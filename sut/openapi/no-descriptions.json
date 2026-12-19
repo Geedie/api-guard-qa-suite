@@ -1,0 +1,22 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Multi-Tenant Order & Workspace API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/v1/workspaces": {
+      "post": {
+        "x-business-rules": ["tenant_isolation", "unique_name_per_tenant"]
+      }
+    },
+    "/api/v1/orders": {
+      "post": {
+        "x-business-rules": ["quantity_range_1_to_100", "workspace_ownership_required"]
+      }
+    },
+    "/api/v1/orders/{id}": {
+      "get": {}
+    }
+  }
+}

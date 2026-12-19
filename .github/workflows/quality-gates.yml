@@ -1,0 +1,105 @@
+name: API-Guard QA Suite Multi-Gate CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  multi-gate-suite:
+    runs-on: ubuntu-latest
+    env:
+      PACT_DO_NOT_TRACK: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run test:all
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: api-guard-qa-reports
+          path: reports/
+
+  publish-pages:
+    needs: [multi-gate-suite]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download QA gate reports
+        uses: actions/download-artifact@v4
+        with:
+          name: api-guard-qa-reports
+          path: artifacts/reports
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Generate Allure HTML report
+        run: |
+          mkdir -p _site
+          npx --yes allure-commandline@2.32.0 generate artifacts/reports/allure-results --clean -o _site/allure
+      - name: Build GitHub Pages index & copy reports
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const site = "_site";
+          fs.mkdirSync(site, { recursive: true });
+          fs.writeFileSync(path.join(site, ".nojekyll"), "", "utf8");
+
+          const esc = (s) =>
+            s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+          const summarySrc = path.join("artifacts", "reports", "qa-gates-summary.md");
+          let summarySection = "";
+          if (fs.existsSync(summarySrc)) {
+            fs.copyFileSync(summarySrc, path.join(site, "qa-gates-summary.md"));
+            const md = esc(fs.readFileSync(summarySrc, "utf8"));
+            summarySection = `<section><h2>qa-gates-summary.md (<a href="./qa-gates-summary.md">raw</a>)</h2><pre>${md}</pre></section>`;
+          }
+
+          const html = `<!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>API-Guard QA Suite — Multi-Gate &amp; Allure Report</title>
+            <style>
+              body { font-family: system-ui, -apple-system, sans-serif; max-width: 1040px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; color: #1f2328; }
+              nav a { display: inline-block; margin-right: 1rem; padding: 0.45rem 0.8rem; background: #0969da; color: #fff; text-decoration: none; border-radius: 6px; font-weight: 600; }
+              pre { background: #f6f8fa; padding: 1rem; border-radius: 6px; overflow-x: auto; border: 1px solid #d0d7de; }
+            </style>
+          </head>
+          <body>
+            <h1>API-Guard QA Suite — CI Report Portal</h1>
+            <nav>
+              <a href="./allure/">Allure HTML Report</a>
+              <a href="./qa-gates-summary.md">QA Gates Summary MD</a>
+            </nav>
+            ${summarySection}
+          </body>
+          </html>
+          `;
+          fs.writeFileSync(path.join(site, "index.html"), html, "utf8");
+          EOF
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

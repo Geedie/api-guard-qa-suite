@@ -1,0 +1,17 @@
+# Node / TypeScript
+node_modules/
+dist/
+build/
+
+# Test & Benchmark Artifacts
+test-results/
+playwright-report/
+reports/allure-results/
+allure-report/
+_site/
+reports/*.json
+!reports/.gitkeep
+
+# Local Secrets
+.env
+.env.local

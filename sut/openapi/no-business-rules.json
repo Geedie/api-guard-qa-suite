@@ -1,0 +1,18 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Multi-Tenant Order & Workspace API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/api/v1/workspaces": {
+      "post": {}
+    },
+    "/api/v1/orders": {
+      "post": {}
+    },
+    "/api/v1/orders/{id}": {
+      "get": {}
+    }
+  }
+}

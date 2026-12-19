@@ -1,0 +1,30 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Multi-Tenant Order & Workspace API",
+    "version": "1.0.0",
+    "description": "Complete OpenAPI specification with full field descriptions and business constraints."
+  },
+  "paths": {
+    "/api/v1/workspaces": {
+      "post": {
+        "summary": "Create tenant workspace",
+        "description": "Requires authenticated tenant user. Workspace name must be 3-64 chars.",
+        "x-business-rules": ["tenant_isolation", "unique_name_per_tenant"]
+      }
+    },
+    "/api/v1/orders": {
+      "post": {
+        "summary": "Create order inside tenant workspace",
+        "description": "Quantity must be >= 1 and <= 100. Workspace must belong to authenticated tenant.",
+        "x-business-rules": ["quantity_range_1_to_100", "workspace_ownership_required"]
+      }
+    },
+    "/api/v1/orders/{id}": {
+      "get": {
+        "summary": "Fetch order by ID",
+        "description": "Enforces BOLA check: only owner tenant or admin may access."
+      }
+    }
+  }
+}

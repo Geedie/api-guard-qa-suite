@@ -1,0 +1,16 @@
+services:
+  sut:
+    image: node:22-alpine
+    working_dir: /app
+    volumes:
+      - ./:/app
+    command: npx tsx sut/server.ts
+    environment:
+      - HOST=0.0.0.0
+    ports:
+      - "4100:4100"
+  zap:
+    image: ghcr.io/zaproxy/zaproxy:stable
+    depends_on:
+      - sut
+    command: zap-api-scan.py -t http://sut:4100/openapi.json -f openapi

@@ -1,0 +1,51 @@
+[
+  {
+    "caseId": "DDT_MIN_VALID_QTY_1",
+    "item": "starter-seat",
+    "quantity": 1,
+    "expectedStatus": 201,
+    "expectedTotalPrice": 25.0
+  },
+  {
+    "caseId": "DDT_BULK_VALID_QTY_10",
+    "item": "enterprise-seat",
+    "quantity": 10,
+    "expectedStatus": 201,
+    "expectedTotalPrice": 250.0
+  },
+  {
+    "caseId": "DDT_BOUNDARY_ZERO_QTY",
+    "item": "starter-seat",
+    "quantity": 0,
+    "expectedStatus": 422,
+    "expectedTotalPrice": null
+  },
+  {
+    "caseId": "DDT_BOUNDARY_NEGATIVE_QTY",
+    "item": "starter-seat",
+    "quantity": -3,
+    "expectedStatus": 422,
+    "expectedTotalPrice": null
+  },
+  {
+    "caseId": "DDT_MAX_VALID_QTY_100",
+    "item": "enterprise-seat",
+    "quantity": 100,
+    "expectedStatus": 201,
+    "expectedTotalPrice": 2500.0
+  },
+  {
+    "caseId": "DDT_OVER_MAX_QTY_101",
+    "item": "enterprise-seat",
+    "quantity": 101,
+    "expectedStatus": 422,
+    "expectedTotalPrice": null
+  },
+  {
+    "caseId": "DDT_NON_INTEGER_QTY",
+    "item": "starter-seat",
+    "quantity": 1.5,
+    "expectedStatus": 422,
+    "expectedTotalPrice": null
+  }
+]

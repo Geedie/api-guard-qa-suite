@@ -1,0 +1,38 @@
+{
+  "name": "api-guard-qa-suite",
+  "version": "1.0.0",
+  "description": "Multi-Gate Shift-Left API QA, OWASP Security, Contract Testing & MCP Governance Suite",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:unit": "tsx tests/unit/proxy-guard.unit.ts",
+    "sut:start": "tsx sut/server.ts",
+    "test:api": "playwright test",
+    "test:contract": "tsx contracts/consumer/order-consumer.pact.test.ts && tsx contracts/provider/order-provider.verify.ts",
+    "test:perf:local": "tsx performance/local-slo-runner.ts",
+    "test:perf:k6": "k6 run performance/smoke-slo.k6.ts",
+    "test:all": "tsx scripts/run-all-gates.ts"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "^1.9.0",
+    "@opentelemetry/resources": "^2.12.0",
+    "@opentelemetry/sdk-trace-node": "^2.12.0",
+    "@opentelemetry/semantic-conventions": "^1.28.0",
+    "express": "^4.21.1",
+    "js-yaml": "^4.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@pact-foundation/pact": "^17.1.4",
+    "@playwright/test": "^1.50.0",
+    "@types/express": "^5.0.0",
+    "@types/js-yaml": "^4.0.9",
+    "@types/jsonwebtoken": "^9.0.7",
+    "@types/node": "^22.10.1",
+    "allure-playwright": "^3.0.7",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

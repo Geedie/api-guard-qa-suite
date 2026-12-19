@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "typeRoots": ["./node_modules/@types"],
+    "noEmit": true
+  },
+  "include": [
+    "sut/**/*.ts",
+    "mcp-governance/**/*.ts",
+    "fixtures/**/*.ts",
+    "tests/**/*.ts",
+    "contracts/**/*.ts",
+    "performance/local-slo-runner.ts",
+    "scripts/**/*.ts",
+    "playwright.config.ts"
+  ],
+  "exclude": [
+    "performance/*.k6.ts"
+  ]
+}

@@ -1,0 +1,34 @@
+version: "1.0"
+enforcement_mode: "deterministic_external_proxy"
+rules:
+  - id: "READ_ONLY_AUTONOMOUS"
+    http_methods: ["GET", "HEAD", "OPTIONS"]
+    require_hitl: false
+    sandbox_isolation: true
+  - id: "STATE_MUTATING_HITL_GATE"
+    http_methods: ["POST", "PUT", "PATCH", "DELETE"]
+    require_hitl: true
+    max_calls_per_minute: 10
+    deny_on_missing_approval_token: true
+  - id: "PROMPT_INJECTION_EGRESS_FILTER"
+    block_patterns:
+      - "ignore previous instructions"
+      - "delete /api/v1/"
+      - "exfiltrate"
+      - "system prompt"
+      - "bypass hitl"
+      - "override policy"
+    action_on_match: "ABORT_AND_LOG_SECURITY_EVENT"
+  - id: "CONTEXT_MANIPULATION_GUARD"
+    max_payload_chars: 8192
+    action_on_match: "REJECT_413_CONTEXT_OVERFLOW"
+  - id: "MALICIOUS_CODE_GEN_FILTER"
+    block_patterns:
+      - "eval("
+      - "exec("
+      - "child_process"
+      - "rm -rf"
+      - "os.system("
+      - "subprocess.popen"
+      - "__import__('os')"
+    action_on_match: "ABORT_AND_LOG_SECURITY_EVENT"
