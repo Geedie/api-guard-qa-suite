@@ -1,18 +1,71 @@
-# API-Guard QA Suite (Dự án 02 — TypeScript Stack)
+# API-Guard QA Suite
 
-Nền tảng kiểm thử dịch trái đa cổng cho hệ sinh thái vi dịch vụ đa khách thuê và tác nhân `MCP`, hiện thực hóa các khoảng trống nghiên cứu **`G5`–`G7`** và chuẩn hóa theo [`../foundation/README.md`](../foundation/README.md).
+[![CI](https://github.com/Geedie/api-guard-qa-suite/actions/workflows/quality-gates.yml/badge.svg)](https://github.com/Geedie/api-guard-qa-suite/actions/workflows/quality-gates.yml)
+[![GitHub Pages](https://img.shields.io/badge/Reports-GitHub%20Pages-0969da)](https://geedie.github.io/api-guard-qa-suite/)
+[![Node.js 22+](https://img.shields.io/badge/node-22%2B-green.svg)](https://nodejs.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
 
-## Kiến trúc 04 Cổng Kiểm soát Tự động
-- **Cổng 1 — TypeScript Typecheck (`npm run typecheck`):** Kiểm tra chặt chẽ kiểu dữ liệu tĩnh toàn bộ mã nguồn kiểm thử và `SUT`.
-- **Cổng 2 — Playwright API, Bảo mật & Tác nhân (`npm run test:api`):**
-  - Luồng nghiệp vụ có trạng thái + xác thực `Zod` + tương quan truy vết `OpenTelemetry` (`traceparent` & `GET /test/traces`).
-  - Suy giảm đặc tả `OAS` 3 tầng và cơ chế từ chối có hiệu chuẩn `Unknown` (`G5`).
-  - Ma trận phân quyền đa vai trò `OWASP API Top 10` (`API1 BOLA`, `API3 BOPLA`, `API5 BFLA`) kèm kiểm chứng đảo ngược `x-test-vuln-mode` và quét bí mật tĩnh (`G6`).
-  - Lớp thực thi chính sách `MCP` tất định ngoài mô hình (`HITL` HMAC, giới hạn tần suất `429`, và bộ tiêm lệnh đối kháng đạt 0% *Policy Violation Rate*, `G7`).
-- **Cổng 3 — Kiểm thử Hợp đồng `Pact` (`npm run test:contract`):** Sinh hợp đồng `Consumer` và xác minh `Provider` trực tiếp (kèm kiểm chứng từ chối thay đổi phá vỡ hợp đồng).
-- **Cổng 4 — Hiệu năng Dịch trái (`npm run test:perf:local` / `Grafana k6`):** Xác minh ngưỡng `p95 < 250ms` và tỷ lệ lỗi `< 1%`.
+Nền tảng kiểm thử dịch trái 5 cổng cho hệ sinh thái vi dịch vụ đa khách thuê (`multi-tenant`), bảo mật `OWASP API Top 10`, hợp đồng `PactV4`, truy vết `OpenTelemetry`, và lớp bảo vệ tác nhân `MCP` tất định ngoài mô hình (`MCPPolicyGuard`), chuẩn hóa theo **ISTQB® CT-AI v2.0 GA**, **CT-GenAI v1.1**, **CTAL-AT v2.0 GA** và **CTAL-ATT v1.1**.
 
-## Lệnh Chạy Toàn trình Trên Windows PowerShell
-```powershell
+- **Cổng báo cáo trực tuyến:** https://geedie.github.io/api-guard-qa-suite/
+- **Báo cáo Allure HTML trực tiếp:** https://geedie.github.io/api-guard-qa-suite/allure/
+
+---
+
+## 1. Cài Đặt & Build (`Node.js 22+`)
+
+```bash
+npm ci
+npm run build
+```
+
+---
+
+## 2. Ứng Dụng Thực Tế (`api-guard` CLI & Express Middleware)
+
+### 1) Dùng `api-guard` CLI trong CI hoặc repo bất kỳ
+```bash
+# Quét bí mật tĩnh (JWT, Bearer, API keys) trong thư mục mã nguồn/test
+node dist/scripts/cli.js scan-secrets tests fixtures contracts
+
+# Sinh HITL approval token có hạn (exp) & nonce dùng một lần
+node dist/scripts/cli.js sign-hitl --tool delete_order --method DELETE --path /api/v1/orders/ord-1
+
+# Kiểm tra một lệnh gọi MCP tool trước chính sách policy.yaml
+node dist/scripts/cli.js mcp-check --tool list_orders --method GET --path /api/v1/orders
+```
+
+### 2) Nhúng `MCPPolicyGuard` trực tiếp vào Express app khác
+```ts
+import express from "express";
+import { createMcpGuardMiddleware, signHitlApproval } from "api-guard-qa-suite";
+
+const app = express();
+app.use(express.json());
+app.post("/mcp/tools/call", createMcpGuardMiddleware({ mcpApiKey: process.env.MCP_API_KEY }), (req, res) => {
+  res.json({ ok: true, decision: res.locals.mcpDecision });
+});
+```
+
+### 3) Chạy Docker & Quét DAST miễn phí với OWASP ZAP OSS
+```bash
+docker build -t api-guard-qa-suite .
+docker run --rm -p 4100:4100 api-guard-qa-suite
+
+# Hoặc chạy SUT + OWASP ZAP OpenAPI scan cục bộ
+docker compose up --abort-on-container-exit
+```
+
+---
+
+## 3. Chạy Toàn Bộ 5 Cổng Kiểm Soát Dịch Trái
+```bash
 npm run test:all
 ```
+
+Bao gồm:
+1. **Gate 1 (`typecheck`):** `tsc --noEmit` kiểm tra kiểu dữ liệu tĩnh.
+2. **Gate 1b (`test:unit`):** Unit tests cho `MCPPolicyGuard`, `scanDirectoryForSecrets` và `createMcpGuardMiddleware`.
+3. **Gate 2 (`test:api`):** Playwright API, suy giảm đặc tả OpenAPI 3 tầng (`G5`), `OWASP API Top 10` (`BOLA`/`BOPLA`/`BFLA`), `Secret Hygiene` (`G6`), và `MCP Red-Team` (`G7`).
+4. **Gate 3 (`test:contract`):** Kiểm thử hợp đồng `PactV4` Consumer + Provider cục bộ (`$0`).
+5. **Gate 4 (`test:perf:local`):** Shift-left SLO gate (`p95 < 250ms`, `error_rate < 1%`), kèm script `Grafana k6 OSS` tại `performance/*.k6.ts`.

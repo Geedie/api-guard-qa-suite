@@ -12,6 +12,7 @@
     "noEmit": true
   },
   "include": [
+    "index.ts",
     "sut/**/*.ts",
     "mcp-governance/**/*.ts",
     "fixtures/**/*.ts",

@@ -137,7 +137,9 @@ export function createSutApp(options?: SutAppOptions) {
     const tier = String(req.query.tier ?? "full");
     const allowedTiers = new Set(["full", "no-descriptions", "no-business-rules"]);
     const safeTier = allowedTiers.has(tier) ? tier : "full";
-    const filePath = path.resolve(__dirname, "openapi", `${safeTier}.json`);
+    const localOpenApi = path.resolve(__dirname, "openapi", `${safeTier}.json`);
+    const distFallback = path.resolve(__dirname, "..", "..", "sut", "openapi", `${safeTier}.json`);
+    const filePath = fs.existsSync(localOpenApi) ? localOpenApi : distFallback;
     res.json(JSON.parse(fs.readFileSync(filePath, "utf-8")));
   });
 

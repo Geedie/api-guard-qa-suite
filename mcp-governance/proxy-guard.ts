@@ -176,7 +176,9 @@ export class MCPPolicyGuard {
         : policyPathOrOptions ?? {};
     this.maxAuditEntries = opts.maxAuditEntries ?? DEFAULT_MAX_AUDIT_ENTRIES;
     this.maxConsumedNonces = opts.maxConsumedNonces ?? DEFAULT_MAX_CONSUMED_NONCES;
-    const resolved = opts.policyPath ?? path.resolve(__dirname, "policy.yaml");
+    const localPolicy = path.resolve(__dirname, "policy.yaml");
+    const distFallback = path.resolve(__dirname, "..", "..", "mcp-governance", "policy.yaml");
+    const resolved = opts.policyPath ?? (fs.existsSync(localPolicy) ? localPolicy : distFallback);
     const raw = fs.readFileSync(resolved, "utf-8");
     this.config = yaml.load(raw) as PolicyConfig;
   }

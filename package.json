@@ -4,9 +4,37 @@
   "description": "Multi-Gate Shift-Left API QA, OWASP Security, Contract Testing & MCP Governance Suite",
   "license": "MIT",
   "private": true,
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "bin": {
+    "api-guard": "dist/scripts/cli.js"
+  },
+  "files": [
+    "dist",
+    "mcp-governance/policy.yaml",
+    "sut/openapi",
+    "LICENSE",
+    "README.md"
+  ],
+  "homepage": "https://geedie.github.io/api-guard-qa-suite/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Geedie/api-guard-qa-suite.git"
+  },
+  "keywords": [
+    "api-testing",
+    "playwright",
+    "owasp",
+    "pact",
+    "mcp",
+    "security",
+    "opentelemetry"
+  ],
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "cli": "tsx scripts/cli.ts",
     "typecheck": "tsc --noEmit",
-    "test:unit": "tsx tests/unit/proxy-guard.unit.ts",
+    "test:unit": "tsx tests/unit/proxy-guard.unit.ts && tsx tests/unit/cli-and-middleware.unit.ts",
     "sut:start": "tsx sut/server.ts",
     "test:api": "playwright test",
     "test:contract": "tsx contracts/consumer/order-consumer.pact.test.ts && tsx contracts/provider/order-provider.verify.ts",

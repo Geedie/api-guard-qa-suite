@@ -19,6 +19,8 @@ jobs:
           node-version: "22"
           cache: "npm"
       - run: npm ci
+      - run: npm run build
+      - run: node dist/scripts/cli.js scan-secrets tests fixtures contracts
       - run: npm run test:all
       - uses: actions/upload-artifact@v4
         if: always()
