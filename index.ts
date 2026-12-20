@@ -46,3 +46,16 @@ export {
   spanExporter,
 } from "./sut/otel-middleware.js";
 export { createSutApp, type SutAppOptions } from "./sut/server.js";
+export {
+  createRateLimitMiddleware,
+  createSecurityHeadersMiddleware,
+  timingSafeStringEqual,
+  type RateLimitMiddlewareOptions,
+} from "./sut/security-middleware.js";
+export {
+  checkSpecDrift,
+  extractExpressRoutes,
+  extractOpenApiRoutes,
+  type SpecDriftOptions,
+  type SpecDriftReport,
+} from "./scripts/spec-drift-checker.js";

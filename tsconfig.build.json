@@ -10,6 +10,7 @@
     "index.ts",
     "mcp-governance/**/*.ts",
     "sut/**/*.ts",
-    "scripts/cli.ts"
+    "scripts/cli.ts",
+    "scripts/spec-drift-checker.ts"
   ]
 }

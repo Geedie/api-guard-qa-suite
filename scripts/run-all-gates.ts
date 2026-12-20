@@ -16,6 +16,7 @@ const GATES: Array<{ gate: string; script: string }> = [
   { gate: "Gate 1a: Lint & Secret Hygiene", script: "lint" },
   { gate: "Gate 1b: Unit Tests (MCPPolicyGuard & SUT Hardening)", script: "test:unit" },
   { gate: "Gate 1c: TypeScript Build", script: "build" },
+  { gate: "Gate 1d: Continuous Spec-Route-Test Drift Gate", script: "test:drift" },
   {
     gate: "Gate 2: Playwright Functional, Spec-Degradation, OWASP RBAC & MCP Red-Team",
     script: "test:api",

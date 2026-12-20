@@ -5,6 +5,7 @@ import { startMcpStdioProxy } from "../mcp-governance/mcp-stdio-proxy.js";
 import { MCPPolicyGuard, signHitlApproval } from "../mcp-governance/proxy-guard.js";
 import { buildSecretSarif, scanDirectoryForSecrets } from "../mcp-governance/secret-scanner.js";
 import { createSutApp } from "../sut/server.js";
+import { checkSpecDrift } from "./spec-drift-checker.js";
 
 function readFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -28,6 +29,8 @@ function printUsage(): void {
       "                                                 Evaluate a tool call against MCPPolicyGuard",
       "  proxy-stdio [--policy <yaml>] [--caller <id>] [--strict-hitl] -- <cmd> [args...]",
       "                                                 Wrap a stdio MCP JSON-RPC 2.0 server with MCPPolicyGuard",
+      "  check-drift [--openapi <path>] [--tests <dir>] [--output <jsonPath>] [--json]",
+      "                                                 Verify Express routes, OpenAPI spec, and tests have zero drift",
       "  serve                                          Start the reference Multi-Tenant SUT + MCP Guard server",
     ].join("\n")
   );
@@ -177,13 +180,50 @@ if (cmd === "proxy-stdio") {
     callerId,
     strictHitlBinding,
   });
+} else if (cmd === "check-drift") {
+  const openapiPath = readFlag(rest, "--openapi");
+  const testsDir = readFlag(rest, "--tests");
+  const outputPath = readFlag(rest, "--output");
+  const asJson = rest.includes("--json");
+  const report = checkSpecDrift({
+    openapiPath,
+    searchDirs: testsDir ? [testsDir] : undefined,
+    outputPath,
+  });
+  if (asJson) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(
+      `Spec Drift Check: ${report.passed ? "PASSED" : "FAILED"} ` +
+        `(routes=${report.expressRoutes.length}, undocumented=${report.undocumentedRoutes.length}, ` +
+        `stale=${report.staleSpecRoutes.length}, untested=${report.untestedRoutes.length})`
+    );
+    if (!report.passed) {
+      if (report.undocumentedRoutes.length) {
+        console.error("  Undocumented routes:", report.undocumentedRoutes.join(", "));
+      }
+      if (report.staleSpecRoutes.length) {
+        console.error("  Stale OpenAPI routes:", report.staleSpecRoutes.join(", "));
+      }
+      if (report.untestedRoutes.length) {
+        console.error("  Untested routes:", report.untestedRoutes.join(", "));
+      }
+    }
+  }
+  process.exit(report.passed ? 0 : 1);
 } else if (cmd === "serve") {
   const port = Number(process.env.PORT ?? 4100);
   const host = process.env.HOST ?? "127.0.0.1";
   const app = createSutApp();
-  app.listen(port, host, () => {
+  const server = app.listen(port, host, () => {
     console.log(`API-Guard SUT & MCP Proxy listening at http://${host}:${port}`);
   });
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}; shutting down API-Guard SUT...`);
+    server.close(() => process.exit(0));
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 } else {
   console.error(`Unknown command: ${cmd}`);
   printUsage();

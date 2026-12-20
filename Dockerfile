@@ -8,6 +8,8 @@ RUN npm run build
 FROM node:22-alpine AS runtime-base
 LABEL org.opencontainers.image.title="api-guard-qa-suite" \
       org.opencontainers.image.description="Multi-Gate Shift-Left API QA, OWASP Security, Contract Testing & MCP Governance Suite" \
+      org.opencontainers.image.version="1.0.0" \
+      org.opencontainers.image.source="https://github.com/Geedie/api-guard-qa-suite" \
       org.opencontainers.image.licenses="MIT"
 WORKDIR /app
 ENV NODE_ENV=production \
@@ -37,5 +39,5 @@ CMD ["npm", "run", "test:all"]
 
 FROM runtime-base AS runtime
 EXPOSE 4100
-HEALTHCHECK --interval=10s --timeout=3s --retries=5 CMD wget -qO- http://127.0.0.1:4100/health || exit 1
+HEALTHCHECK --interval=10s --timeout=3s --retries=5 CMD wget -qO- http://127.0.0.1:4100/readyz || exit 1
 CMD ["node", "dist/sut/server.js"]

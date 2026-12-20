@@ -4,21 +4,27 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   multi-gate-suite:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       PACT_DO_NOT_TRACK: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version-file: ".nvmrc"
           cache: "npm"
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm run lint
       - run: npm run verify:pack
       - run: node dist/scripts/cli.js scan-secrets tests fixtures contracts mcp-governance scripts --sarif reports/secrets.sarif.json
@@ -32,6 +38,7 @@ jobs:
   docker-image:
     needs: [multi-gate-suite]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
@@ -51,6 +58,14 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Verify CLI container entrypoint
         run: docker run --rm api-guard-cli:smoke --help
+      - name: Trivy scan CLI image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: "api-guard-cli:smoke"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
       - name: Smoke-build & run QA runner unit tests
         uses: docker/build-push-action@v6
         with:
@@ -78,6 +93,8 @@ jobs:
           target: runtime
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: true
+          sbom: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/api-guard-qa-suite:latest
             ghcr.io/${{ github.repository_owner }}/api-guard-qa-suite:${{ github.sha }}
@@ -91,6 +108,8 @@ jobs:
           target: cli
           platforms: linux/amd64,linux/arm64
           push: true
+          provenance: true
+          sbom: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/api-guard-cli:latest
             ghcr.io/${{ github.repository_owner }}/api-guard-cli:${{ github.sha }}

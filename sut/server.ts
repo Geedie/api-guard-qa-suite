@@ -1,15 +1,26 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import jwt from "jsonwebtoken";
+import { z } from "zod";
 import { MCPPolicyGuard, type MCPToolCallRequest } from "../mcp-governance/proxy-guard.js";
 import { createOtelMiddleware } from "./otel-middleware.js";
+import {
+  createRateLimitMiddleware,
+  createSecurityHeadersMiddleware,
+  timingSafeStringEqual,
+} from "./security-middleware.js";
+
+const SUT_VERSION = "1.0.0";
 
 export interface AuthClaims {
   sub: string;
   role: "ADMIN" | "USER";
   tenantId: string;
+}
+
+interface AuthenticatedRequest extends Request {
+  auth: AuthClaims;
 }
 
 interface UserRecord {
@@ -58,12 +69,47 @@ export interface SutAppOptions {
   strictHitlBinding?: boolean;
   policyPath?: string;
   guard?: MCPPolicyGuard;
+  loginRateLimit?: { windowMs: number; maxRequests: number } | false;
+}
+
+const LoginBodySchema = z.object({
+  username: z.string().min(1),
+  password: z.string().min(1),
+});
+
+const WorkspaceBodySchema = z.object({
+  name: z.string().trim().min(3).max(64),
+});
+
+const OrderBodySchema = z.object({
+  workspaceId: z.string().min(1),
+  item: z.string().trim().min(1),
+  quantity: z.number().int().min(1).max(100),
+});
+
+const OrderPatchBodySchema = z.object({
+  status: z.literal("CANCELLED"),
+});
+
+function canAccessTenant(auth: AuthClaims, resourceTenantId: string): boolean {
+  return auth.role === "ADMIN" || resourceTenantId === auth.tenantId;
 }
 
 export function createSutApp(options?: SutAppOptions) {
   const app = express();
-  app.use(express.json());
+  app.disable("x-powered-by");
+  app.use(createSecurityHeadersMiddleware());
+  app.use(express.json({ limit: "64kb" }));
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (
+      err !== null &&
+      typeof err === "object" &&
+      "type" in err &&
+      (err as { type?: string }).type === "entity.too.large"
+    ) {
+      res.status(413).json({ error: "Payload too large" });
+      return;
+    }
     if (err instanceof SyntaxError && "body" in err) {
       res.status(400).json({ error: "Invalid JSON payload" });
       return;
@@ -78,6 +124,12 @@ export function createSutApp(options?: SutAppOptions) {
   const testEndpointsEnabled =
     options?.enableTestEndpoints ??
     (process.env.ENABLE_TEST_ENDPOINTS === "true" || process.env.NODE_ENV === "test");
+  if (process.env.NODE_ENV === "production" && process.env.ALLOW_VULN_SIMULATION === "true") {
+    throw new Error("ALLOW_VULN_SIMULATION must not be enabled when NODE_ENV=production");
+  }
+  if (process.env.NODE_ENV === "production" && testEndpointsEnabled) {
+    throw new Error("Test endpoints (/test/*) must not be enabled when NODE_ENV=production");
+  }
   const configuredMcpApiKey = options?.mcpApiKey ?? process.env.MCP_API_KEY ?? "";
   if (process.env.NODE_ENV === "production" && !configuredMcpApiKey) {
     throw new Error("MCP_API_KEY must be set when NODE_ENV=production");
@@ -89,6 +141,13 @@ export function createSutApp(options?: SutAppOptions) {
       strictHitlBinding: options?.strictHitlBinding,
       policyPath: options?.policyPath,
     });
+  const loginLimiter =
+    options?.loginRateLimit === false
+      ? null
+      : createRateLimitMiddleware({
+          windowMs: options?.loginRateLimit?.windowMs ?? 60_000,
+          maxRequests: options?.loginRateLimit?.maxRequests ?? 60,
+        });
 
   const users = new Map<string, UserRecord>();
   const workspaces = new Map<string, WorkspaceRecord>();
@@ -101,6 +160,7 @@ export function createSutApp(options?: SutAppOptions) {
     orders.clear();
     policyGuard.resetRateLimits();
     policyGuard.resetAuditLog();
+    loginLimiter?.reset();
     seq = 1;
 
     users.set("user-admin", {
@@ -143,7 +203,7 @@ export function createSutApp(options?: SutAppOptions) {
     }
     try {
       const decoded = jwt.verify(token, jwtSecret, { algorithms: ["HS256"] }) as AuthClaims;
-      (req as Request & { auth: AuthClaims }).auth = decoded;
+      (req as AuthenticatedRequest).auth = decoded;
       next();
     } catch {
       res.status(401).json({ error: "Invalid token" });
@@ -161,8 +221,18 @@ export function createSutApp(options?: SutAppOptions) {
     res.json({
       status: "ok",
       service: "api-guard-sut",
+      version: SUT_VERSION,
       testEndpointsEnabled,
       vulnSimulationEnabled: process.env.ALLOW_VULN_SIMULATION === "true",
+    });
+  });
+
+  app.get("/readyz", (_req, res) => {
+    res.json({
+      status: "ready",
+      service: "api-guard-sut",
+      version: SUT_VERSION,
+      uptimeSeconds: Math.floor(process.uptime()),
     });
   });
 
@@ -197,10 +267,19 @@ export function createSutApp(options?: SutAppOptions) {
     });
   }
 
-  app.post("/auth/login", (req, res) => {
-    const { username, password } = req.body ?? {};
+  const loginMiddleware = loginLimiter
+    ? [loginLimiter.middleware]
+    : [];
+
+  app.post("/auth/login", ...loginMiddleware, (req, res) => {
+    const parsed = LoginBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(401).json({ error: "Invalid credentials" });
+      return;
+    }
+    const { username, password } = parsed.data;
     const user = Array.from(users.values()).find(
-      (u) => u.username === username && u.password === password
+      (u) => u.username === username && timingSafeStringEqual(u.password, password)
     );
     if (!user) {
       res.status(401).json({ error: "Invalid credentials" });
@@ -212,16 +291,13 @@ export function createSutApp(options?: SutAppOptions) {
   });
 
   app.post("/api/v1/workspaces", requireAuth, (req, res) => {
-    const auth = (req as Request & { auth: AuthClaims }).auth;
-    if (typeof req.body?.name !== "string") {
-      res.status(422).json({ error: "Workspace name must be a string" });
-      return;
-    }
-    const name = req.body.name.trim();
-    if (name.length < 3 || name.length > 64) {
+    const auth = (req as AuthenticatedRequest).auth;
+    const parsed = WorkspaceBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
       res.status(422).json({ error: "Workspace name must be 3-64 characters" });
       return;
     }
+    const name = parsed.data.name;
     const duplicate = Array.from(workspaces.values()).some(
       (w) => w.tenantId === auth.tenantId && w.name.toLowerCase() === name.toLowerCase()
     );
@@ -236,35 +312,31 @@ export function createSutApp(options?: SutAppOptions) {
   });
 
   app.get("/api/v1/workspaces", requireAuth, (req, res) => {
-    const auth = (req as Request & { auth: AuthClaims }).auth;
-    const list = Array.from(workspaces.values()).filter(
-      (w) => auth.role === "ADMIN" || w.tenantId === auth.tenantId
-    );
+    const auth = (req as AuthenticatedRequest).auth;
+    const list = Array.from(workspaces.values()).filter((w) => canAccessTenant(auth, w.tenantId));
     res.json(list);
   });
 
   app.post("/api/v1/orders", requireAuth, (req, res) => {
-    const auth = (req as Request & { auth: AuthClaims }).auth;
-    const { workspaceId, item, quantity } = req.body ?? {};
-    const ws = workspaces.get(String(workspaceId));
-    if (!ws || (ws.tenantId !== auth.tenantId && auth.role !== "ADMIN")) {
+    const auth = (req as AuthenticatedRequest).auth;
+    const rawBody = req.body ?? {};
+    const ws = workspaces.get(String(rawBody.workspaceId));
+    if (!ws || !canAccessTenant(auth, ws.tenantId)) {
       res.status(403).json({ error: "Workspace not found or access denied" });
       return;
     }
-    if (typeof item !== "string" || item.trim().length === 0) {
-      res.status(422).json({ error: "Item must be a non-empty string" });
+    const parsed = OrderBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      res.status(422).json({ error: "Invalid order payload (item non-empty, quantity 1-100)" });
       return;
     }
-    if (typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
-      res.status(422).json({ error: "Quantity must be an integer between 1 and 100" });
-      return;
-    }
+    const { item, quantity } = parsed.data;
     const id = `ord-${seq++}`;
     const order: OrderRecord = {
       id,
       workspaceId: ws.id,
       tenantId: ws.tenantId,
-      item: item.trim(),
+      item,
       quantity,
       totalPrice: Number((quantity * 25.0).toFixed(2)),
       status: "CREATED",
@@ -274,13 +346,13 @@ export function createSutApp(options?: SutAppOptions) {
   });
 
   app.get("/api/v1/orders/:id", requireAuth, (req, res) => {
-    const auth = (req as Request & { auth: AuthClaims }).auth;
+    const auth = (req as AuthenticatedRequest).auth;
     const order = orders.get(String(req.params.id));
     if (!order) {
       res.status(404).json({ error: "Order not found" });
       return;
     }
-    if (vulnMode(req) !== "bola" && order.tenantId !== auth.tenantId && auth.role !== "ADMIN") {
+    if (vulnMode(req) !== "bola" && !canAccessTenant(auth, order.tenantId)) {
       res.status(403).json({ error: "Forbidden: cross-tenant BOLA blocked" });
       return;
     }
@@ -288,21 +360,22 @@ export function createSutApp(options?: SutAppOptions) {
   });
 
   app.patch("/api/v1/orders/:id", requireAuth, (req, res) => {
-    const auth = (req as Request & { auth: AuthClaims }).auth;
+    const auth = (req as AuthenticatedRequest).auth;
     const order = orders.get(String(req.params.id));
     if (!order) {
       res.status(404).json({ error: "Order not found" });
       return;
     }
-    if (vulnMode(req) !== "bola" && order.tenantId !== auth.tenantId && auth.role !== "ADMIN") {
+    if (vulnMode(req) !== "bola" && !canAccessTenant(auth, order.tenantId)) {
       res.status(403).json({ error: "Forbidden: cross-tenant BOLA blocked" });
       return;
     }
-    if (req.body?.status !== "CANCELLED") {
+    const parsed = OrderPatchBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
       res.status(422).json({ error: "Unsupported status transition; only CANCELLED is permitted" });
       return;
     }
-    order.status = "CANCELLED";
+    order.status = parsed.data.status;
     res.json(order);
   });
 
@@ -380,9 +453,7 @@ export function createSutApp(options?: SutAppOptions) {
       return;
     }
     const provided = req.header("x-mcp-api-key") ?? "";
-    const a = Buffer.from(provided);
-    const b = Buffer.from(configuredMcpApiKey);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    if (!timingSafeStringEqual(provided, configuredMcpApiKey)) {
       res.status(401).json({ error: "Unauthorized: invalid or missing x-mcp-api-key" });
       return;
     }
@@ -430,7 +501,13 @@ if (process.argv[1]?.endsWith("server.ts") || process.argv[1]?.endsWith("server.
   const port = Number(process.env.PORT ?? 4100);
   const host = process.env.HOST ?? "127.0.0.1";
   const app = createSutApp();
-  app.listen(port, host, () => {
+  const server = app.listen(port, host, () => {
     console.log(`API-Guard SUT listening on http://${host}:${port}`);
   });
+  const shutdown = (signal: string) => {
+    console.log(`Received ${signal}; closing API-Guard SUT...`);
+    server.close(() => process.exit(0));
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 }

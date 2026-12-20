@@ -3,6 +3,14 @@ services:
     build:
       context: .
       target: runtime
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
     ports:
       - "4100:4100"
     environment:
@@ -13,7 +21,7 @@ services:
       - ALLOW_VULN_SIMULATION=${ALLOW_VULN_SIMULATION:-false}
       - ENABLE_TEST_ENDPOINTS=${ENABLE_TEST_ENDPOINTS:-false}
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4100/health"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4100/readyz"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -23,6 +31,11 @@ services:
     build:
       context: .
       target: qa-runner
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
     volumes:
       - ./reports:/app/reports
     environment:

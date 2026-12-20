@@ -12,6 +12,8 @@ import {
 } from "../../mcp-governance/mcp-stdio-proxy.js";
 import { MCPPolicyGuard, signHitlApproval } from "../../mcp-governance/proxy-guard.js";
 import { buildSecretSarif, scanDirectoryForSecrets } from "../../mcp-governance/secret-scanner.js";
+import { checkSpecDrift } from "../../scripts/spec-drift-checker.js";
+import { createSutApp } from "../../sut/server.js";
 
 async function run(): Promise<void> {
   // 1. Secret scanner finds dynamically constructed JWT, skips clean files
@@ -267,6 +269,81 @@ async function run(): Promise<void> {
     { encoding: "utf-8" }
   );
   assert.equal(checkProc.status, 0);
+
+  // 6. Rate limiting, production fail-closed guards, and spec-drift detection
+  const rlApp = createSutApp({
+    enableTestEndpoints: false,
+    loginRateLimit: { windowMs: 60_000, maxRequests: 2 },
+  });
+  const rlServer = rlApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => rlServer.once("listening", resolve));
+  const rlAddr = rlServer.address();
+  assert.ok(rlAddr && typeof rlAddr === "object");
+  const rlUrl = `http://127.0.0.1:${rlAddr.port}`;
+  try {
+    const body = JSON.stringify({ username: "nobody", password: "bad" });
+    const r1 = await fetch(`${rlUrl}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    const r2 = await fetch(`${rlUrl}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    const r3 = await fetch(`${rlUrl}/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+    assert.equal(r1.status, 401);
+    assert.equal(r2.status, 401);
+    assert.equal(r3.status, 429);
+    assert.ok(r3.headers.get("retry-after"));
+  } finally {
+    await new Promise<void>((resolve) => rlServer.close(() => resolve()));
+  }
+
+  const prevEnv = process.env.NODE_ENV;
+  const prevVuln = process.env.ALLOW_VULN_SIMULATION;
+  const prevTestEp = process.env.ENABLE_TEST_ENDPOINTS;
+  const prevJwt = process.env.SUT_JWT_SECRET;
+  const prevMcpKey = process.env.MCP_API_KEY;
+  try {
+    process.env.NODE_ENV = "production";
+    process.env.SUT_JWT_SECRET = ["prod", "jwt", "unit", "value", "32chars"].join("-");
+    process.env.MCP_API_KEY = ["prod", "mcp", "unit", "val"].join("-");
+    process.env.ALLOW_VULN_SIMULATION = "true";
+    process.env.ENABLE_TEST_ENDPOINTS = "false";
+    assert.throws(() => createSutApp(), /ALLOW_VULN_SIMULATION/);
+
+    process.env.ALLOW_VULN_SIMULATION = "false";
+    process.env.ENABLE_TEST_ENDPOINTS = "true";
+    assert.throws(() => createSutApp(), /Test endpoints/);
+  } finally {
+    process.env.NODE_ENV = prevEnv;
+    process.env.ALLOW_VULN_SIMULATION = prevVuln;
+    process.env.ENABLE_TEST_ENDPOINTS = prevTestEp;
+    process.env.SUT_JWT_SECRET = prevJwt;
+    process.env.MCP_API_KEY = prevMcpKey;
+  }
+
+  const cleanDrift = checkSpecDrift();
+  assert.equal(cleanDrift.passed, true);
+
+  const extraApp = createSutApp({ enableTestEndpoints: false, loginRateLimit: false });
+  extraApp.get("/api/v1/undocumented-probe", (_req, res) => res.json({ ok: true }));
+  const dirtyDrift = checkSpecDrift({ app: extraApp });
+  assert.equal(dirtyDrift.passed, false);
+  assert.ok(dirtyDrift.undocumentedRoutes.includes("GET /api/v1/undocumented-probe"));
+
+  const driftProc = spawnSync(
+    process.execPath,
+    ["--import", "tsx", cliPath, "check-drift", "--json"],
+    { encoding: "utf-8" }
+  );
+  assert.equal(driftProc.status, 0);
 
   console.log("MCP stdio JSON-RPC 2.0 & CLI subprocess unit tests PASSED.");
 }

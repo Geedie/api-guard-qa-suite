@@ -19,6 +19,13 @@
         "responses": { "200": { "description": "Healthy" } }
       }
     },
+    "/readyz": {
+      "get": {
+        "summary": "Service readiness probe",
+        "description": "Returns readiness status, version, and uptime.",
+        "responses": { "200": { "description": "Ready" } }
+      }
+    },
     "/auth/login": {
       "post": {
         "summary": "Issue tenant-scoped JWT",

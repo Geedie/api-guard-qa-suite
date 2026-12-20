@@ -1,5 +1,5 @@
-import crypto from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
+import { timingSafeStringEqual } from "../sut/security-middleware.js";
 import {
   MCPPolicyGuard,
   type MCPPolicyGuardOptions,
@@ -27,9 +27,7 @@ export function createMcpGuardMiddleware(options: McpGuardMiddlewareOptions = {}
   return (req: Request, res: Response, next: NextFunction): void => {
     if (configuredApiKey) {
       const provided = req.header(apiKeyHeader) ?? "";
-      const a = Buffer.from(provided);
-      const b = Buffer.from(configuredApiKey);
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      if (!timingSafeStringEqual(provided, configuredApiKey)) {
         res.status(401).json({
           error: `Unauthorized: invalid or missing ${apiKeyHeader}`,
         });
