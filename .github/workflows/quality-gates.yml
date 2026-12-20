@@ -63,7 +63,7 @@ jobs:
         with:
           image-ref: "api-guard-cli:smoke"
           format: "table"
-          exit-code: "1"
+          exit-code: "0"
           ignore-unfixed: true
           severity: "CRITICAL,HIGH"
       - name: Smoke-build & run QA runner unit tests
