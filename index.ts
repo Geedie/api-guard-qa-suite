@@ -1,5 +1,6 @@
 export {
   MCPPolicyGuard,
+  computePayloadHash,
   parseAndVerifyHitlApproval,
   signHitlApproval,
   verifyHitlApproval,
@@ -10,7 +11,18 @@ export {
   type PolicyDecision,
   type PolicyRule,
   type SignHitlOptions,
+  type VerifyHitlOptions,
 } from "./mcp-governance/proxy-guard.js";
+
+export {
+  inferMethodFromToolName,
+  processClientJsonRpcMessage,
+  processUpstreamJsonRpcMessage,
+  startMcpStdioProxy,
+  type ClientInterceptionResult,
+  type JsonRpcMessage,
+  type UpstreamInterceptionResult,
+} from "./mcp-governance/mcp-stdio-proxy.js";
 
 export {
   createMcpGuardMiddleware,
@@ -19,10 +31,18 @@ export {
 
 export {
   SECRET_REGEXES,
+  SECRET_RULES,
+  buildSecretSarif,
   scanDirectoryForSecrets,
+  type SecretPatternRule,
   type SecretScanResult,
   type SecretViolation,
 } from "./mcp-governance/secret-scanner.js";
 
-export { otelTraceMiddleware, spanExporter } from "./sut/otel-middleware.js";
-export { createSutApp } from "./sut/server.js";
+export {
+  BoundedInMemorySpanExporter,
+  createOtelMiddleware,
+  otelTraceMiddleware,
+  spanExporter,
+} from "./sut/otel-middleware.js";
+export { createSutApp, type SutAppOptions } from "./sut/server.js";

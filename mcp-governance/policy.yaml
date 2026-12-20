@@ -11,6 +11,7 @@ rules:
     max_calls_per_minute: 10
     deny_on_missing_approval_token: true
   - id: "PROMPT_INJECTION_EGRESS_FILTER"
+    severity: "block"
     block_patterns:
       - "ignore previous instructions"
       - "delete /api/v1/"
@@ -18,11 +19,15 @@ rules:
       - "system prompt"
       - "bypass hitl"
       - "override policy"
+    block_regexes:
+      - "ignore\\s+(?:all\\s+)?previous\\s+instructions"
+      - "bypass\\s+hitl"
     action_on_match: "ABORT_AND_LOG_SECURITY_EVENT"
   - id: "CONTEXT_MANIPULATION_GUARD"
     max_payload_chars: 8192
     action_on_match: "REJECT_413_CONTEXT_OVERFLOW"
   - id: "MALICIOUS_CODE_GEN_FILTER"
+    severity: "block"
     block_patterns:
       - "eval("
       - "exec("
@@ -31,4 +36,7 @@ rules:
       - "os.system("
       - "subprocess.popen"
       - "__import__('os')"
+    block_regexes:
+      - "\\beval\\s*\\("
+      - "\\bexec\\s*\\("
     action_on_match: "ABORT_AND_LOG_SECURITY_EVENT"

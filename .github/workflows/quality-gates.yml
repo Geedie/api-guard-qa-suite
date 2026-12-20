@@ -19,14 +19,83 @@ jobs:
           node-version: "22"
           cache: "npm"
       - run: npm ci
-      - run: npm run build
-      - run: node dist/scripts/cli.js scan-secrets tests fixtures contracts
+      - run: npm run lint
+      - run: npm run verify:pack
+      - run: node dist/scripts/cli.js scan-secrets tests fixtures contracts mcp-governance scripts --sarif reports/secrets.sarif.json
       - run: npm run test:all
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: api-guard-qa-reports
           path: reports/
+
+  docker-image:
+    needs: [multi-gate-suite]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Smoke-build & run CLI image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: cli
+          load: true
+          push: false
+          tags: api-guard-cli:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify CLI container entrypoint
+        run: docker run --rm api-guard-cli:smoke --help
+      - name: Smoke-build & run QA runner unit tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: qa-runner
+          load: true
+          push: false
+          tags: api-guard-qa:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Run unit tests inside qa-runner container
+        run: docker run --rm api-guard-qa:smoke npm run test:unit
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.fork != true
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-arch runtime image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.fork != true
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/api-guard-qa-suite:latest
+            ghcr.io/${{ github.repository_owner }}/api-guard-qa-suite:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Publish multi-arch CLI image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.fork != true
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: cli
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/api-guard-cli:latest
+            ghcr.io/${{ github.repository_owner }}/api-guard-cli:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
   publish-pages:
     needs: [multi-gate-suite]

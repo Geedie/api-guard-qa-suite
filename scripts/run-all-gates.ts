@@ -13,8 +13,9 @@ interface GateResult {
 const continueOnError = process.argv.includes("--continue-on-error");
 
 const GATES: Array<{ gate: string; script: string }> = [
-  { gate: "Gate 1: TypeScript Typecheck", script: "typecheck" },
+  { gate: "Gate 1a: Lint & Secret Hygiene", script: "lint" },
   { gate: "Gate 1b: Unit Tests (MCPPolicyGuard & SUT Hardening)", script: "test:unit" },
+  { gate: "Gate 1c: TypeScript Build", script: "build" },
   {
     gate: "Gate 2: Playwright Functional, Spec-Degradation, OWASP RBAC & MCP Red-Team",
     script: "test:api",
@@ -51,8 +52,11 @@ for (const g of GATES) {
       ? spawnSync("cmd.exe", ["/c", "npm", "run", g.script], { stdio: "inherit", shell: false })
       : spawnSync("npm", ["run", g.script], { stdio: "inherit", shell: false });
 
+  if (proc.error) {
+    console.error(`Failed to spawn gate '${g.gate}': ${proc.error.message}`);
+  }
   const durationMs = Math.round(performance.now() - t0);
-  const passed = proc.status === 0;
+  const passed = !proc.error && proc.status === 0;
   results.push({
     gate: g.gate,
     command: `npm run ${g.script}`,
@@ -71,7 +75,16 @@ for (const g of GATES) {
 fs.mkdirSync(repDir, { recursive: true });
 fs.writeFileSync(
   path.join(repDir, "qa-gates-summary.json"),
-  JSON.stringify({ all_passed: allPassed, gates: results }, null, 2),
+  JSON.stringify(
+    {
+      timestamp: new Date().toISOString(),
+      node_version: process.version,
+      all_passed: allPassed,
+      gates: results,
+    },
+    null,
+    2
+  ),
   "utf-8"
 );
 

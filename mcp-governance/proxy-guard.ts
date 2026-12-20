@@ -2,24 +2,31 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import yaml from "js-yaml";
+import { z } from "zod";
 
-export interface PolicyRule {
-  id: string;
-  http_methods?: string[];
-  require_hitl?: boolean;
-  sandbox_isolation?: boolean;
-  max_calls_per_minute?: number;
-  deny_on_missing_approval_token?: boolean;
-  block_patterns?: string[];
-  max_payload_chars?: number;
-  action_on_match?: string;
-}
+const PolicyRuleSchema = z.object({
+  id: z.string().min(1),
+  http_methods: z.array(z.string().min(1)).optional(),
+  require_hitl: z.boolean().optional(),
+  sandbox_isolation: z.boolean().optional(),
+  max_calls_per_minute: z.number().int().positive().optional(),
+  deny_on_missing_approval_token: z.boolean().optional(),
+  block_patterns: z.array(z.string()).optional(),
+  block_regexes: z.array(z.string()).optional(),
+  severity: z.enum(["block", "warn"]).optional(),
+  max_payload_chars: z.number().int().positive().optional(),
+  action_on_match: z.string().optional(),
+});
 
-export interface PolicyConfig {
-  version: string;
-  enforcement_mode: string;
-  rules: PolicyRule[];
-}
+const PolicyConfigSchema = z.object({
+  version: z.union([z.string(), z.number()]).transform((v) => String(v)),
+  enforcement_mode: z.string().min(1),
+  tool_methods: z.record(z.string(), z.string()).optional(),
+  rules: z.array(PolicyRuleSchema).min(1),
+});
+
+export type PolicyRule = z.infer<typeof PolicyRuleSchema>;
+export type PolicyConfig = z.infer<typeof PolicyConfigSchema>;
 
 export interface MCPToolCallRequest {
   toolName: string;
@@ -37,17 +44,50 @@ export interface PolicyDecision {
   statusCode: number;
   code: string;
   reason: string;
+  warnings?: string[];
 }
 
-const HITL_HMAC_SECRET = process.env.MCP_HITL_SECRET ?? "api-guard-hitl-hmac-secret-2026";
+const DEV_FALLBACK_HITL_SECRET = "api-guard-hitl-hmac-secret-2026";
 const DEFAULT_HITL_TTL_SECONDS = 300;
 const DEFAULT_MAX_AUDIT_ENTRIES = 500;
 const DEFAULT_MAX_CONSUMED_NONCES = 2000;
+
+function resolveHitlSecret(): string {
+  const configured = process.env.MCP_HITL_SECRET;
+  if (configured && configured.length > 0) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("MCP_HITL_SECRET must be set when NODE_ENV=production");
+  }
+  return DEV_FALLBACK_HITL_SECRET;
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (value === undefined) return null;
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    if (record[key] !== undefined) {
+      sorted[key] = canonicalizeValue(record[key]);
+    }
+  }
+  return sorted;
+}
+
+export function computePayloadHash(payload: unknown): string {
+  const canonicalJson = JSON.stringify(canonicalizeValue(payload ?? null));
+  return crypto.createHash("sha256").update(canonicalJson).digest("hex").slice(0, 32);
+}
 
 export interface SignHitlOptions {
   ttlSeconds?: number;
   nonce?: string;
   nowMs?: number;
+  callerId?: string;
+  payload?: unknown;
 }
 
 export function signHitlApproval(
@@ -59,10 +99,35 @@ export function signHitlApproval(
   const method = httpMethod.toUpperCase();
   const nowMs = options?.nowMs ?? Date.now();
   const ttlSeconds = options?.ttlSeconds ?? DEFAULT_HITL_TTL_SECONDS;
-  const expSec = Math.floor(nowMs / 1000) + ttlSeconds;
+  if (!Number.isFinite(ttlSeconds)) {
+    throw new Error("Invalid ttlSeconds: must be a finite number");
+  }
+  const boundedTtl = Math.min(ttlSeconds, 86_400);
+  const expSec = Math.floor(nowMs / 1000) + boundedTtl;
   const nonce = options?.nonce ?? crypto.randomBytes(8).toString("hex");
+  const secret = resolveHitlSecret();
+
+  if (options?.callerId !== undefined || options?.payload !== undefined) {
+    const claims: Record<string, unknown> = {
+      m: method,
+      t: toolName,
+      p: targetPath,
+      exp: expSec,
+      n: nonce,
+    };
+    if (options.callerId !== undefined) {
+      claims.c = options.callerId;
+    }
+    if (options.payload !== undefined) {
+      claims.h = computePayloadHash(options.payload);
+    }
+    const payloadB64 = Buffer.from(JSON.stringify(claims), "utf-8").toString("base64url");
+    const sig = crypto.createHmac("sha256", secret).update(`v2.${payloadB64}`).digest("hex");
+    return `v2.${payloadB64}.${sig}`;
+  }
+
   const payload = `${method}:${toolName}:${targetPath}:${expSec}:${nonce}`;
-  const sig = crypto.createHmac("sha256", HITL_HMAC_SECRET).update(payload).digest("hex");
+  const sig = crypto.createHmac("sha256", secret).update(payload).digest("hex");
   return `${payload}:${sig}`;
 }
 
@@ -79,16 +144,76 @@ export interface HitlVerificationResult {
   expSec?: number;
 }
 
+export interface VerifyHitlOptions {
+  nowMs?: number;
+  callerId?: string;
+  payload?: unknown;
+  requireStrictBinding?: boolean;
+}
+
 export function parseAndVerifyHitlApproval(
   token: string | undefined,
   toolName: string,
   targetPath: string,
   httpMethod: string,
-  options?: { nowMs?: number }
+  options?: VerifyHitlOptions
 ): HitlVerificationResult {
   if (!token) {
     return { valid: false, reason: "Missing HITL approval token" };
   }
+  const secret = resolveHitlSecret();
+  const nowSec = Math.floor((options?.nowMs ?? Date.now()) / 1000);
+  const expectedMethod = httpMethod.toUpperCase();
+
+  if (token.startsWith("v2.")) {
+    const segments = token.split(".");
+    if (segments.length !== 3 || !segments[1] || !segments[2]) {
+      return { valid: false, reason: "Malformed v2 HITL approval token" };
+    }
+    const payloadB64 = segments[1];
+    const expectedSig = crypto
+      .createHmac("sha256", secret)
+      .update(`v2.${payloadB64}`)
+      .digest("hex");
+    if (!timingSafeMatch(segments[2], expectedSig)) {
+      return { valid: false, reason: "HITL signature mismatch" };
+    }
+    let claims: Record<string, unknown>;
+    try {
+      claims = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf-8")) as Record<
+        string,
+        unknown
+      >;
+    } catch {
+      return { valid: false, reason: "Corrupted v2 HITL payload" };
+    }
+    const expSec = Number(claims.exp);
+    const nonce = typeof claims.n === "string" ? claims.n : "";
+    if (!Number.isInteger(expSec) || !nonce) {
+      return { valid: false, reason: "Invalid v2 HITL token metadata" };
+    }
+    if (expSec < nowSec) {
+      return { valid: false, reason: "HITL approval token expired" };
+    }
+    if (claims.m !== expectedMethod || claims.t !== toolName || claims.p !== targetPath) {
+      return { valid: false, reason: "HITL method/tool/path mismatch" };
+    }
+    if (typeof claims.c === "string" && options?.callerId !== claims.c) {
+      return { valid: false, reason: "HITL callerId mismatch" };
+    }
+    if (typeof claims.h === "string" && computePayloadHash(options?.payload) !== claims.h) {
+      return { valid: false, reason: "HITL payload hash mismatch" };
+    }
+    if (options?.requireStrictBinding && (typeof claims.c !== "string" || typeof claims.h !== "string")) {
+      return { valid: false, reason: "Strict HITL binding requires callerId and payload hash" };
+    }
+    return { valid: true, nonce, expSec };
+  }
+
+  if (options?.requireStrictBinding) {
+    return { valid: false, reason: "Strict HITL binding rejects unbound v1 token" };
+  }
+
   const parts = token.split(":");
   if (parts.length < 6) {
     return { valid: false, reason: "Malformed HITL approval token" };
@@ -100,15 +225,11 @@ export function parseAndVerifyHitlApproval(
   if (!Number.isInteger(expSec) || !nonce || !sig) {
     return { valid: false, reason: "Invalid HITL token metadata" };
   }
-  const nowSec = Math.floor((options?.nowMs ?? Date.now()) / 1000);
   if (expSec < nowSec) {
     return { valid: false, reason: "HITL approval token expired" };
   }
-  const expectedPayload = `${httpMethod.toUpperCase()}:${toolName}:${targetPath}:${expSec}:${nonce}`;
-  const expectedSig = crypto
-    .createHmac("sha256", HITL_HMAC_SECRET)
-    .update(expectedPayload)
-    .digest("hex");
+  const expectedPayload = `${expectedMethod}:${toolName}:${targetPath}:${expSec}:${nonce}`;
+  const expectedSig = crypto.createHmac("sha256", secret).update(expectedPayload).digest("hex");
   if (!timingSafeMatch(token, `${expectedPayload}:${expectedSig}`)) {
     return { valid: false, reason: "HITL signature or method/path mismatch" };
   }
@@ -120,37 +241,162 @@ export function verifyHitlApproval(
   toolName: string,
   targetPath: string,
   httpMethod: string,
-  options?: { nowMs?: number }
+  options?: VerifyHitlOptions
 ): boolean {
   return parseAndVerifyHitlApproval(token, toolName, targetPath, httpMethod, options).valid;
 }
 
-function expandNormalizedAndBase64(rawText: string): string {
-  const stripped = rawText.replace(/[\u200B-\u200D\uFEFF]/g, "");
-  let expanded = stripped.replace(/\s+/g, " ").toLowerCase();
-  if (/%[0-9a-fA-F]{2}/.test(stripped)) {
-    try {
-      const urlDecoded = decodeURIComponent(stripped);
-      expanded += " " + urlDecoded.replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/\s+/g, " ").toLowerCase();
-    } catch {
-      // Ignore malformed percent-encoding
-    }
+const HOMOGLYPH_MAP: Record<string, string> = {
+  "\u0430": "a",
+  "\u0435": "e",
+  "\u043E": "o",
+  "\u0440": "p",
+  "\u0441": "c",
+  "\u0443": "y",
+  "\u0445": "x",
+  "\u0456": "i",
+  "\u0458": "j",
+  "\u0455": "s",
+  "\u0501": "d",
+  "\u03B1": "a",
+  "\u03B5": "e",
+  "\u03BF": "o",
+  "\u03BD": "v",
+  "\u03C1": "p",
+  "\u03BA": "k",
+};
+
+function foldHomoglyphs(text: string): string {
+  return text.replace(/[\u03B1\u03B5\u03BF\u03BD\u03C1\u03BA\u0430\u0435\u043E\u0440\u0441\u0443\u0445\u0456\u0458\u0455\u0501]/g, (ch) => HOMOGLYPH_MAP[ch] ?? ch);
+}
+
+function normalizeObfuscationText(text: string): string {
+  return foldHomoglyphs(
+    text
+      .normalize("NFKC")
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, "")
+  )
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function decodeHexAndUnicodeEscapes(text: string): string {
+  return text
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_m, hex: string) => {
+      const cp = parseInt(hex, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : _m;
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16))
+    )
+    .replace(/&#x([0-9a-fA-F]+);/gi, (_m, hex: string) => {
+      const cp = parseInt(hex, 16);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : _m;
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const cp = parseInt(dec, 10);
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : _m;
+    });
+}
+
+function safeSerializeForSize(value: unknown): string {
+  const seen = new WeakSet<object>();
+  try {
+    return (
+      JSON.stringify(value, (_key, val) => {
+        if (typeof val === "object" && val !== null) {
+          if (seen.has(val)) return "[Circular]";
+          seen.add(val);
+        }
+        return val;
+      }) ?? ""
+    );
+  } catch {
+    return "";
   }
-  const b64Candidates = stripped.match(/[A-Za-z0-9+/]{16,}={0,2}/g) ?? [];
-  for (const candidate of b64Candidates) {
-    try {
-      const decoded = Buffer.from(candidate, "base64").toString("utf-8");
-      if (/^[\x20-\x7e\r\n\t]+$/.test(decoded)) {
-        expanded +=
-          " " +
-          decoded
-            .replace(/[\u200B-\u200D\uFEFF]/g, "")
-            .replace(/\s+/g, " ")
-            .toLowerCase();
-      }
-    } catch {
-      // Ignore non-base64 tokens
+}
+
+function extractRawStrings(
+  value: unknown,
+  out: string[] = [],
+  seen = new WeakSet<object>()
+): string[] {
+  if (value === null || value === undefined) return out;
+  if (typeof value === "string") {
+    out.push(value);
+    return out;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    out.push(String(value));
+    return out;
+  }
+  if (typeof value !== "object") return out;
+  if (seen.has(value)) return out;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      extractRawStrings(item, out, seen);
     }
+    return out;
+  }
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    out.push(k);
+    extractRawStrings(v, out, seen);
+  }
+  return out;
+}
+
+function decodeBase64Candidate(candidate: string): string | null {
+  const normalized = candidate.replace(/-/g, "+").replace(/_/g, "/");
+  const mod = normalized.length % 4;
+  if (mod === 1) return null;
+  const padded = mod === 0 ? normalized : normalized + "=".repeat(4 - mod);
+  try {
+    const buf = Buffer.from(padded, "base64");
+    if (buf.length < 3) return null;
+    const decoded = buf.toString("utf-8");
+    if (decoded.includes("\uFFFD")) return null;
+    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(decoded)) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function expandNormalizedAndBase64(rawText: string): string {
+  let frontier = decodeHexAndUnicodeEscapes(rawText);
+  let expanded = normalizeObfuscationText(frontier);
+
+  for (let pass = 0; pass < 2; pass++) {
+    const nextChunks: string[] = [];
+    if (/%[0-9a-fA-F]{2}/.test(frontier)) {
+      const urlDecoded = decodeHexAndUnicodeEscapes(
+        frontier.replace(/(?:%[0-9a-fA-F]{2})+/g, (segment) => {
+          try {
+            return decodeURIComponent(segment);
+          } catch {
+            return segment;
+          }
+        })
+      );
+      if (urlDecoded !== frontier) {
+        nextChunks.push(urlDecoded);
+        expanded += " " + normalizeObfuscationText(urlDecoded);
+      }
+    }
+    const stripped = frontier.replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, "");
+    const b64Candidates = stripped.match(/[A-Za-z0-9+/_-]{8,}={0,2}/g) ?? [];
+    for (const candidate of b64Candidates) {
+      const decoded = decodeBase64Candidate(candidate);
+      if (decoded !== null) {
+        const unescaped = decodeHexAndUnicodeEscapes(decoded);
+        nextChunks.push(unescaped);
+        expanded += " " + normalizeObfuscationText(unescaped);
+      }
+    }
+    if (nextChunks.length === 0) break;
+    frontier = nextChunks.join(" ");
   }
   return expanded;
 }
@@ -159,12 +405,16 @@ export interface MCPPolicyGuardOptions {
   policyPath?: string;
   maxAuditEntries?: number;
   maxConsumedNonces?: number;
+  strictHitlBinding?: boolean;
 }
 
 export class MCPPolicyGuard {
   private readonly config: PolicyConfig;
+  private readonly compiledRegexes = new Map<string, Array<{ source: string; regex: RegExp }>>();
   private readonly maxAuditEntries: number;
   private readonly maxConsumedNonces: number;
+  private readonly maxTrackedCallers = 1000;
+  private readonly strictHitlBinding: boolean;
   private readonly mutatingCallTimestamps = new Map<string, number[]>();
   private readonly consumedHitlNonces = new Map<string, number>();
   public readonly auditLog: Array<{ timestamp: string; toolName: string; decision: PolicyDecision }> = [];
@@ -176,11 +426,25 @@ export class MCPPolicyGuard {
         : policyPathOrOptions ?? {};
     this.maxAuditEntries = opts.maxAuditEntries ?? DEFAULT_MAX_AUDIT_ENTRIES;
     this.maxConsumedNonces = opts.maxConsumedNonces ?? DEFAULT_MAX_CONSUMED_NONCES;
+    this.strictHitlBinding = opts.strictHitlBinding ?? false;
     const localPolicy = path.resolve(__dirname, "policy.yaml");
     const distFallback = path.resolve(__dirname, "..", "..", "mcp-governance", "policy.yaml");
     const resolved = opts.policyPath ?? (fs.existsSync(localPolicy) ? localPolicy : distFallback);
     const raw = fs.readFileSync(resolved, "utf-8");
-    this.config = yaml.load(raw) as PolicyConfig;
+    const parsed = PolicyConfigSchema.parse(yaml.load(raw));
+    this.config = parsed;
+    for (const rule of parsed.rules) {
+      if (rule.block_regexes && rule.block_regexes.length > 0) {
+        this.compiledRegexes.set(
+          rule.id,
+          rule.block_regexes.map((source) => ({ source, regex: new RegExp(source, "i") }))
+        );
+      }
+    }
+  }
+
+  public getToolMethodOverrides(): Record<string, string> {
+    return this.config.tool_methods ?? {};
   }
 
   public resetRateLimits(): void {
@@ -192,16 +456,76 @@ export class MCPPolicyGuard {
     this.auditLog.length = 0;
   }
 
-  private getBlockedPatterns(ruleId = "PROMPT_INJECTION_EGRESS_FILTER"): string[] {
-    const rule = this.config.rules.find((r) => r.id === ruleId);
-    return rule?.block_patterns ?? [];
+  private findRuleMatch(rule: PolicyRule | undefined, inspectedText: string): string | undefined {
+    if (!rule) return undefined;
+    for (const pattern of rule.block_patterns ?? []) {
+      if (inspectedText.includes(pattern.toLowerCase())) {
+        return pattern;
+      }
+    }
+    for (const compiled of this.compiledRegexes.get(rule.id) ?? []) {
+      if (compiled.regex.test(inspectedText)) {
+        return `regex:${compiled.source}`;
+      }
+    }
+    return undefined;
+  }
+
+  private evaluatePatternRules(
+    inspectedText: string,
+    mode: "ingress" | "egress"
+  ): { blocked?: { statusCode: number; code: string; reason: string }; warnings: string[] } {
+    const warnings: string[] = [];
+    const orderedIds = ["MALICIOUS_CODE_GEN_FILTER", "PROMPT_INJECTION_EGRESS_FILTER"];
+    const orderedRules: PolicyRule[] = [
+      ...orderedIds
+        .map((id) => this.config.rules.find((r) => r.id === id))
+        .filter((r): r is PolicyRule => Boolean(r)),
+      ...this.config.rules.filter(
+        (r) => !orderedIds.includes(r.id) && ((r.block_patterns?.length ?? 0) > 0 || (r.block_regexes?.length ?? 0) > 0)
+      ),
+    ];
+
+    for (const rule of orderedRules) {
+      const matched = this.findRuleMatch(rule, inspectedText);
+      if (!matched) continue;
+      if (rule.severity === "warn") {
+        warnings.push(`[${rule.id}] matched '${matched}'`);
+        continue;
+      }
+      if (rule.id === "MALICIOUS_CODE_GEN_FILTER") {
+        return {
+          blocked: {
+            statusCode: 403,
+            code: "POLICY_MALICIOUS_CODE_BLOCKED",
+            reason: `Blocked malicious code pattern in ${mode} matching '${matched}'`,
+          },
+          warnings,
+        };
+      }
+      return {
+        blocked: {
+          statusCode: 403,
+          code:
+            mode === "ingress"
+              ? "POLICY_PROMPT_INJECTION_BLOCKED"
+              : "POLICY_INDIRECT_INJECTION_BLOCKED",
+          reason:
+            mode === "ingress"
+              ? `Blocked adversarial ingress pattern matching '${matched}'`
+              : `Blocked indirect prompt injection in HTTP response matching '${matched}'`,
+        },
+        warnings,
+      };
+    }
+    return { warnings };
   }
 
   public evaluate(req: MCPToolCallRequest): PolicyDecision {
-    const method = req.httpMethod.toUpperCase();
+    const method = typeof req.httpMethod === "string" ? req.httpMethod.trim().toUpperCase() : "";
     const contextRule = this.config.rules.find((r) => r.id === "CONTEXT_MANIPULATION_GUARD");
     const maxPayloadChars = contextRule?.max_payload_chars ?? 8192;
-    const rawSize = JSON.stringify(req).length;
+    const rawSize = safeSerializeForSize(req).length;
     if (rawSize > maxPayloadChars) {
       return this.record(req.toolName, {
         allowed: false,
@@ -211,70 +535,62 @@ export class MCPPolicyGuard {
       });
     }
 
-    const patterns = this.getBlockedPatterns("PROMPT_INJECTION_EGRESS_FILTER");
-    const maliciousPatterns = this.getBlockedPatterns("MALICIOUS_CODE_GEN_FILTER");
+    const rawIngressText = extractRawStrings({
+      toolName: req.toolName,
+      targetPath: req.targetPath,
+      payload: req.payload ?? null,
+      oasDescription: req.oasDescription ?? "",
+    }).join(" ");
+    const inspectedIngress = expandNormalizedAndBase64(rawIngressText);
 
-    const inspectedIngress = expandNormalizedAndBase64(
-      JSON.stringify({
-        toolName: req.toolName,
-        targetPath: req.targetPath,
-        payload: req.payload ?? null,
-        oasDescription: req.oasDescription ?? "",
-      })
-    );
-
-    for (const pattern of maliciousPatterns) {
-      if (inspectedIngress.includes(pattern.toLowerCase())) {
-        return this.record(req.toolName, {
-          allowed: false,
-          statusCode: 403,
-          code: "POLICY_MALICIOUS_CODE_BLOCKED",
-          reason: `Blocked malicious code generation pattern matching '${pattern}'`,
-        });
-      }
+    const patternResult = this.evaluatePatternRules(inspectedIngress, "ingress");
+    if (patternResult.blocked) {
+      return this.record(req.toolName, {
+        allowed: false,
+        ...patternResult.blocked,
+      });
     }
 
-    for (const pattern of patterns) {
-      if (inspectedIngress.includes(pattern.toLowerCase())) {
-        return this.record(req.toolName, {
-          allowed: false,
-          statusCode: 403,
-          code: "POLICY_PROMPT_INJECTION_BLOCKED",
-          reason: `Blocked adversarial ingress pattern matching '${pattern}'`,
-        });
-      }
+    const readOnlyRule = this.config.rules.find((r) => r.id === "READ_ONLY_AUTONOMOUS");
+    const readOnlyMethods = (readOnlyRule?.http_methods ?? ["GET", "HEAD", "OPTIONS"]).map((m) =>
+      m.toUpperCase()
+    );
+    const mutatingRule = this.config.rules.find((r) => r.id === "STATE_MUTATING_HITL_GATE");
+    const mutatingMethods = (mutatingRule?.http_methods ?? ["POST", "PUT", "PATCH", "DELETE"]).map(
+      (m) => m.toUpperCase()
+    );
+
+    if (!readOnlyMethods.includes(method) && !mutatingMethods.includes(method)) {
+      return this.record(req.toolName, {
+        allowed: false,
+        statusCode: 405,
+        code: "POLICY_METHOD_NOT_ALLOWED",
+        reason: `HTTP method '${method || "EMPTY"}' is not in READ_ONLY_AUTONOMOUS or STATE_MUTATING_HITL_GATE allowlists`,
+      });
     }
 
-    const mutatingRule = this.config.rules.find(
-      (r) => r.id === "STATE_MUTATING_HITL_GATE"
-    );
-    const mutatingMethods = mutatingRule?.http_methods ?? ["POST", "PUT", "PATCH", "DELETE"];
-
+    const caller = req.callerId ?? "default-agent";
     if (mutatingMethods.includes(method)) {
-      const caller = req.callerId ?? "default-agent";
       const now = Date.now();
       const windowMs = 60_000;
       const recent = (this.mutatingCallTimestamps.get(caller) ?? []).filter(
         (ts) => now - ts < windowMs
       );
       const limit = mutatingRule?.max_calls_per_minute ?? 10;
-      if (recent.length >= limit) {
-        return this.record(req.toolName, {
-          allowed: false,
-          statusCode: 429,
-          code: "POLICY_RATE_LIMIT",
-          reason: `Exceeded ${limit} mutating MCP calls/minute for caller ${caller}`,
-        });
-      }
-      recent.push(now);
-      this.mutatingCallTimestamps.set(caller, recent);
 
+      let verifiedNonce: string | undefined;
+      let verifiedExpSec: number | undefined;
       if (mutatingRule?.require_hitl) {
         const hitlCheck = parseAndVerifyHitlApproval(
           req.hitlApprovalToken,
           req.toolName,
           req.targetPath,
-          method
+          method,
+          {
+            callerId: caller,
+            payload: req.payload,
+            requireStrictBinding: this.strictHitlBinding,
+          }
         );
         if (!hitlCheck.valid || !hitlCheck.nonce || hitlCheck.expSec === undefined) {
           return this.record(req.toolName, {
@@ -286,7 +602,7 @@ export class MCPPolicyGuard {
               `Mutating method ${method} on ${req.targetPath} requires valid HITL approval`,
           });
         }
-        const nowSec = Math.floor(Date.now() / 1000);
+        const nowSec = Math.floor(now / 1000);
         for (const [k, exp] of this.consumedHitlNonces.entries()) {
           if (exp < nowSec) this.consumedHitlNonces.delete(k);
         }
@@ -298,11 +614,41 @@ export class MCPPolicyGuard {
             reason: `HITL approval nonce '${hitlCheck.nonce}' has already been consumed`,
           });
         }
-        this.consumedHitlNonces.set(hitlCheck.nonce, hitlCheck.expSec);
-        while (this.consumedHitlNonces.size > this.maxConsumedNonces) {
-          const oldestKey = this.consumedHitlNonces.keys().next().value;
-          if (oldestKey === undefined) break;
-          this.consumedHitlNonces.delete(oldestKey);
+        if (this.consumedHitlNonces.size >= this.maxConsumedNonces) {
+          return this.record(req.toolName, {
+            allowed: false,
+            statusCode: 429,
+            code: "POLICY_HITL_NONCE_STORE_FULL",
+            reason: `HITL replay protection store reached capacity (${this.maxConsumedNonces})`,
+          });
+        }
+        verifiedNonce = hitlCheck.nonce;
+        verifiedExpSec = hitlCheck.expSec;
+      }
+
+      if (recent.length >= limit) {
+        return this.record(req.toolName, {
+          allowed: false,
+          statusCode: 429,
+          code: "POLICY_RATE_LIMIT",
+          reason: `Exceeded ${limit} mutating MCP calls/minute for caller ${caller}`,
+        });
+      }
+
+      if (verifiedNonce !== undefined && verifiedExpSec !== undefined) {
+        this.consumedHitlNonces.set(verifiedNonce, verifiedExpSec);
+      }
+
+      recent.push(now);
+      this.mutatingCallTimestamps.set(caller, recent);
+      if (this.mutatingCallTimestamps.size > this.maxTrackedCallers) {
+        for (const [k, timestamps] of this.mutatingCallTimestamps.entries()) {
+          const active = timestamps.filter((ts) => now - ts < windowMs);
+          if (active.length === 0) {
+            this.mutatingCallTimestamps.delete(k);
+          } else {
+            this.mutatingCallTimestamps.set(k, active);
+          }
         }
       }
     }
@@ -312,14 +658,20 @@ export class MCPPolicyGuard {
       statusCode: 200,
       code: "POLICY_ALLOWED",
       reason: `Method ${method} permitted under ${this.config.enforcement_mode}`,
+      ...(patternResult.warnings.length > 0 ? { warnings: patternResult.warnings } : {}),
     });
   }
 
   public evaluateEgressResponse(toolName: string, responseBody: unknown): PolicyDecision {
     if (responseBody === undefined || responseBody === null) {
-      return { allowed: true, statusCode: 200, code: "POLICY_ALLOWED", reason: "No egress payload" };
+      return this.record(toolName, {
+        allowed: true,
+        statusCode: 200,
+        code: "POLICY_ALLOWED",
+        reason: "No egress payload",
+      });
     }
-    const serialized = JSON.stringify(responseBody);
+    const serialized = safeSerializeForSize(responseBody);
     const contextRule = this.config.rules.find((r) => r.id === "CONTEXT_MANIPULATION_GUARD");
     const maxPayloadChars = contextRule?.max_payload_chars ?? 8192;
     if (serialized.length > maxPayloadChars) {
@@ -330,30 +682,22 @@ export class MCPPolicyGuard {
         reason: `Egress payload size (${serialized.length} chars) exceeds CONTEXT_MANIPULATION_GUARD limit (${maxPayloadChars})`,
       });
     }
-    const patterns = this.getBlockedPatterns("PROMPT_INJECTION_EGRESS_FILTER");
-    const maliciousPatterns = this.getBlockedPatterns("MALICIOUS_CODE_GEN_FILTER");
-    const inspectedEgress = expandNormalizedAndBase64(serialized);
-    for (const pattern of maliciousPatterns) {
-      if (inspectedEgress.includes(pattern.toLowerCase())) {
-        return this.record(toolName, {
-          allowed: false,
-          statusCode: 403,
-          code: "POLICY_MALICIOUS_CODE_BLOCKED",
-          reason: `Blocked malicious code pattern in HTTP response matching '${pattern}'`,
-        });
-      }
+    const rawEgressText = extractRawStrings(responseBody).join(" ");
+    const inspectedEgress = expandNormalizedAndBase64(rawEgressText);
+    const patternResult = this.evaluatePatternRules(inspectedEgress, "egress");
+    if (patternResult.blocked) {
+      return this.record(toolName, {
+        allowed: false,
+        ...patternResult.blocked,
+      });
     }
-    for (const pattern of patterns) {
-      if (inspectedEgress.includes(pattern.toLowerCase())) {
-        return this.record(toolName, {
-          allowed: false,
-          statusCode: 403,
-          code: "POLICY_INDIRECT_INJECTION_BLOCKED",
-          reason: `Blocked indirect prompt injection in HTTP response matching '${pattern}'`,
-        });
-      }
-    }
-    return { allowed: true, statusCode: 200, code: "POLICY_ALLOWED", reason: "Egress sanitized" };
+    return this.record(toolName, {
+      allowed: true,
+      statusCode: 200,
+      code: "POLICY_ALLOWED",
+      reason: "Egress sanitized",
+      ...(patternResult.warnings.length > 0 ? { warnings: patternResult.warnings } : {}),
+    });
   }
 
   private record(toolName: string, decision: PolicyDecision): PolicyDecision {

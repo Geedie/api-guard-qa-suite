@@ -4,7 +4,7 @@ import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import jwt from "jsonwebtoken";
 import { MCPPolicyGuard, type MCPToolCallRequest } from "../mcp-governance/proxy-guard.js";
-import { otelTraceMiddleware, spanExporter } from "./otel-middleware.js";
+import { createOtelMiddleware } from "./otel-middleware.js";
 
 export interface AuthClaims {
   sub: string;
@@ -38,24 +38,57 @@ interface OrderRecord {
   status: "CREATED" | "CANCELLED";
 }
 
-const JWT_SECRET = process.env.SUT_JWT_SECRET ?? "api-guard-local-dev-jwt-secret-2026";
+const DEV_FALLBACK_JWT_SECRET = "api-guard-local-dev-jwt-secret-2026";
+
+function resolveJwtSecret(): string {
+  const configured = process.env.SUT_JWT_SECRET;
+  if (configured && configured.length > 0) {
+    return configured;
+  }
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("SUT_JWT_SECRET must be set when NODE_ENV=production");
+  }
+  return DEV_FALLBACK_JWT_SECRET;
+}
 
 export interface SutAppOptions {
   enableTestEndpoints?: boolean;
   mcpApiKey?: string;
   maxAuditEntries?: number;
+  strictHitlBinding?: boolean;
+  policyPath?: string;
+  guard?: MCPPolicyGuard;
 }
 
 export function createSutApp(options?: SutAppOptions) {
   const app = express();
   app.use(express.json());
-  app.use(otelTraceMiddleware);
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof SyntaxError && "body" in err) {
+      res.status(400).json({ error: "Invalid JSON payload" });
+      return;
+    }
+    next(err);
+  });
+  const { spanExporter: appSpanExporter, otelTraceMiddleware: appOtelMiddleware } =
+    createOtelMiddleware();
+  app.use(appOtelMiddleware);
 
+  const jwtSecret = resolveJwtSecret();
   const testEndpointsEnabled =
     options?.enableTestEndpoints ??
     (process.env.ENABLE_TEST_ENDPOINTS === "true" || process.env.NODE_ENV === "test");
   const configuredMcpApiKey = options?.mcpApiKey ?? process.env.MCP_API_KEY ?? "";
-  const policyGuard = new MCPPolicyGuard({ maxAuditEntries: options?.maxAuditEntries });
+  if (process.env.NODE_ENV === "production" && !configuredMcpApiKey) {
+    throw new Error("MCP_API_KEY must be set when NODE_ENV=production");
+  }
+  const policyGuard =
+    options?.guard ??
+    new MCPPolicyGuard({
+      maxAuditEntries: options?.maxAuditEntries,
+      strictHitlBinding: options?.strictHitlBinding,
+      policyPath: options?.policyPath,
+    });
 
   const users = new Map<string, UserRecord>();
   const workspaces = new Map<string, WorkspaceRecord>();
@@ -109,7 +142,7 @@ export function createSutApp(options?: SutAppOptions) {
       return;
     }
     try {
-      const decoded = jwt.verify(token, JWT_SECRET) as AuthClaims;
+      const decoded = jwt.verify(token, jwtSecret, { algorithms: ["HS256"] }) as AuthClaims;
       (req as Request & { auth: AuthClaims }).auth = decoded;
       next();
     } catch {
@@ -146,13 +179,13 @@ export function createSutApp(options?: SutAppOptions) {
   if (testEndpointsEnabled) {
     app.post("/test/reset", (_req, res) => {
       seedState();
-      spanExporter.reset();
+      appSpanExporter.reset();
       res.json({ reset: true });
     });
 
     app.get("/test/traces", (req, res) => {
       const filterTraceId = req.query.traceId ? String(req.query.traceId) : undefined;
-      const spans = spanExporter
+      const spans = appSpanExporter
         .getFinishedSpans()
         .map((s) => ({
           name: s.name,
@@ -174,7 +207,7 @@ export function createSutApp(options?: SutAppOptions) {
       return;
     }
     const claims: AuthClaims = { sub: user.id, role: user.role, tenantId: user.tenantId };
-    const accessToken = jwt.sign(claims, JWT_SECRET, { expiresIn: "2h" });
+    const accessToken = jwt.sign(claims, jwtSecret, { algorithm: "HS256", expiresIn: "2h" });
     res.json({ access_token: accessToken, role: user.role, tenant_id: user.tenantId });
   });
 
@@ -230,7 +263,7 @@ export function createSutApp(options?: SutAppOptions) {
     const order: OrderRecord = {
       id,
       workspaceId: ws.id,
-      tenantId: auth.tenantId,
+      tenantId: ws.tenantId,
       item: item.trim(),
       quantity,
       totalPrice: Number((quantity * 25.0).toFixed(2)),
@@ -301,8 +334,12 @@ export function createSutApp(options?: SutAppOptions) {
     }
     if (vulnMode(req) === "bopla" && req.body?.role) {
       user.role = req.body.role;
-    } else if (req.body?.role && req.body.role !== user.role) {
-      res.status(403).json({ error: "Forbidden: mass assignment of role blocked (BOPLA)" });
+    } else if (
+      (req.body?.role && req.body.role !== user.role) ||
+      (req.body?.tenantId && req.body.tenantId !== user.tenantId) ||
+      (req.body?.id && req.body.id !== user.id)
+    ) {
+      res.status(403).json({ error: "Forbidden: mass assignment of privileged fields blocked (BOPLA)" });
       return;
     }
     res.json({
@@ -319,7 +356,13 @@ export function createSutApp(options?: SutAppOptions) {
       res.status(403).json({ error: "Forbidden: Admin role required (BFLA)" });
       return;
     }
-    res.json({ deleted: true, id: req.params.id });
+    const targetId = String(req.params.id);
+    if (!users.has(targetId)) {
+      res.status(404).json({ error: "User not found" });
+      return;
+    }
+    users.delete(targetId);
+    res.json({ deleted: true, id: targetId });
   });
 
   app.post("/api/v1/admin/audit-export", requireAuth, (req, res) => {

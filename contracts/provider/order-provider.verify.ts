@@ -50,6 +50,26 @@ async function verifyWithRealPactVerifier(): Promise<void> {
             body: JSON.stringify({ name: "Seeded Workspace" }),
           });
         },
+        "tenant_a_user has active order ord-2": async () => {
+          await fetch(`${baseUrl}/test/reset`, { method: "POST" });
+          const wsRes = await fetch(`${baseUrl}/api/v1/workspaces`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${access_token}`,
+            },
+            body: JSON.stringify({ name: "Seeded Workspace" }),
+          });
+          const ws = (await wsRes.json()) as { id: string };
+          await fetch(`${baseUrl}/api/v1/orders`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${access_token}`,
+            },
+            body: JSON.stringify({ workspaceId: ws.id, item: "pact-sku", quantity: 2 }),
+          });
+        },
       },
     });
 
@@ -58,7 +78,8 @@ async function verifyWithRealPactVerifier(): Promise<void> {
     // Negative live-provider verification: Pact Verifier must reject a breaking-change contract
     const rawContract = JSON.parse(fs.readFileSync(pactFile, "utf-8"));
     rawContract.interactions[0].response.body.content.legacy_removed_field = "required";
-    const tmpBreakingPath = path.join(os.tmpdir(), "breaking-pact-v4.json");
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "breaking-pact-"));
+    const tmpBreakingPath = path.join(tmpDir, "breaking-pact-v4.json");
     fs.writeFileSync(tmpBreakingPath, JSON.stringify(rawContract), "utf-8");
 
     try {
@@ -86,15 +107,35 @@ async function verifyWithRealPactVerifier(): Promise<void> {
               body: JSON.stringify({ name: "Seeded Workspace" }),
             });
           },
+          "tenant_a_user has active order ord-2": async () => {
+            await fetch(`${baseUrl}/test/reset`, { method: "POST" });
+            const wsRes = await fetch(`${baseUrl}/api/v1/workspaces`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${access_token}`,
+              },
+              body: JSON.stringify({ name: "Seeded Workspace" }),
+            });
+            const ws = (await wsRes.json()) as { id: string };
+            await fetch(`${baseUrl}/api/v1/orders`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${access_token}`,
+              },
+              body: JSON.stringify({ workspaceId: ws.id, item: "pact-sku", quantity: 2 }),
+            });
+          },
         },
       });
       await assert.rejects(() => brokenVerifier.verifyProvider());
     } finally {
-      if (fs.existsSync(tmpBreakingPath)) fs.unlinkSync(tmpBreakingPath);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 
     console.log(
-      "Real @pact-foundation/pact Verifier PASSED (2/2 PactV4 interactions + live breaking-change rejection)."
+      "Real @pact-foundation/pact Verifier PASSED (4/4 PactV4 interactions + live breaking-change rejection)."
     );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -1,16 +1,37 @@
 services:
   sut:
-    image: node:22-alpine
-    working_dir: /app
-    volumes:
-      - ./:/app
-    command: npx tsx sut/server.ts
-    environment:
-      - HOST=0.0.0.0
+    build:
+      context: .
+      target: runtime
     ports:
       - "4100:4100"
+    environment:
+      - HOST=0.0.0.0
+      - SUT_JWT_SECRET=${SUT_JWT_SECRET:-dev-compose-jwt-signing}
+      - MCP_API_KEY=${MCP_API_KEY:-dev-compose-mcp-access}
+      - MCP_HITL_SECRET=${MCP_HITL_SECRET:-dev-compose-hitl-hmac}
+      - ALLOW_VULN_SIMULATION=${ALLOW_VULN_SIMULATION:-false}
+      - ENABLE_TEST_ENDPOINTS=${ENABLE_TEST_ENDPOINTS:-false}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4100/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  qa-runner:
+    profiles: ["qa"]
+    build:
+      context: .
+      target: qa-runner
+    volumes:
+      - ./reports:/app/reports
+    environment:
+      - PACT_DO_NOT_TRACK=true
+
   zap:
+    profiles: ["dast"]
     image: ghcr.io/zaproxy/zaproxy:stable
     depends_on:
-      - sut
+      sut:
+        condition: service_healthy
     command: zap-api-scan.py -t http://sut:4100/openapi.json -f openapi

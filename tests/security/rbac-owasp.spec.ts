@@ -96,4 +96,46 @@ test.describe("Gap G6: OWASP API Security Top 10 Multi-Role RBAC Matrix", () => 
     });
     expect(exportAllowed.status()).toBe(200);
   });
+
+  test("API2 Broken Auth: rejects missing, forged, and invalid-credential authentication", async ({
+    request,
+  }) => {
+    const noToken = await request.get("/api/v1/workspaces");
+    expect(noToken.status()).toBe(401);
+
+    const forgedToken = await request.get("/api/v1/workspaces", {
+      headers: { Authorization: "Bearer " + "forged-invalid-sig" },
+    });
+    expect(forgedToken.status()).toBe(401);
+
+    const badLogin = await request.post("/auth/login", {
+      data: { username: "tenant_a_user", password: "bad-pw" },
+    });
+    expect(badLogin.status()).toBe(401);
+  });
+
+  test("API1/API3 Extended: blocks cross-tenant workspace order creation and tenantId mass assignment", async ({
+    request,
+  }) => {
+    const tenantA = await loginAs(request, "tenant_a_user");
+    const tenantB = await loginAs(request, "tenant_b_user");
+
+    const wsRes = await request.post("/api/v1/workspaces", {
+      headers: { Authorization: `Bearer ${tenantA.token}` },
+      data: { name: "Tenant A Exclusive WS" },
+    });
+    const ws = await wsRes.json();
+
+    const crossOrder = await request.post("/api/v1/orders", {
+      headers: { Authorization: `Bearer ${tenantB.token}` },
+      data: { workspaceId: ws.id, item: "hijack-sku", quantity: 1 },
+    });
+    expect(crossOrder.status()).toBe(403);
+
+    const tenantTamper = await request.patch("/api/v1/users/me", {
+      headers: { Authorization: `Bearer ${tenantA.token}` },
+      data: { tenantId: "tenant-b" },
+    });
+    expect(tenantTamper.status()).toBe(403);
+  });
 });

@@ -7,16 +7,20 @@
   "paths": {
     "/api/v1/workspaces": {
       "post": {
-        "x-business-rules": ["tenant_isolation", "unique_name_per_tenant"]
+        "x-business-rules": ["tenant_isolation", "unique_name_per_tenant"],
+        "responses": { "201": { "description": "Created" } }
       }
     },
     "/api/v1/orders": {
       "post": {
-        "x-business-rules": ["quantity_range_1_to_100", "workspace_ownership_required"]
+        "x-business-rules": ["quantity_range_1_to_100", "workspace_ownership_required"],
+        "responses": { "201": { "description": "Created" } }
       }
     },
     "/api/v1/orders/{id}": {
-      "get": {}
+      "get": {
+        "responses": { "200": { "description": "OK" } }
+      }
     }
   }
 }

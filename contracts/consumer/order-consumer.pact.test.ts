@@ -69,6 +69,56 @@ async function generateRealPactContract(): Promise<void> {
       assert.equal(ordData.status, "CREATED");
     });
 
+  await pact
+    .addInteraction()
+    .given("tenant_a_user has active order ord-2")
+    .uponReceiving("a request to fetch order ord-2")
+    .withRequest("GET", "/api/v1/orders/ord-2")
+    .willRespondWith(200, (builder) => {
+      builder.headers({ "Content-Type": "application/json" });
+      builder.jsonBody({
+        id: MatchersV3.like("ord-2"),
+        workspaceId: MatchersV3.like("ws-1"),
+        tenantId: MatchersV3.like("tenant-a"),
+        item: MatchersV3.like("pact-sku"),
+        quantity: MatchersV3.integer(2),
+        totalPrice: MatchersV3.number(50),
+        status: MatchersV3.regex("^(CREATED|CANCELLED)$", "CREATED"),
+      });
+    })
+    .executeTest(async (mockserver) => {
+      const getResp = await fetch(`${mockserver.url}/api/v1/orders/ord-2`);
+      assert.equal(getResp.status, 200);
+      const body = (await getResp.json()) as { id: string };
+      assert.equal(body.id, "ord-2");
+    });
+
+  await pact
+    .addInteraction()
+    .given("tenant_a_user has active order ord-2")
+    .uponReceiving("a request to cancel order ord-2")
+    .withRequest("PATCH", "/api/v1/orders/ord-2", (builder) => {
+      builder.headers({ "Content-Type": "application/json" });
+      builder.jsonBody({ status: "CANCELLED" });
+    })
+    .willRespondWith(200, (builder) => {
+      builder.headers({ "Content-Type": "application/json" });
+      builder.jsonBody({
+        id: MatchersV3.like("ord-2"),
+        status: MatchersV3.like("CANCELLED"),
+      });
+    })
+    .executeTest(async (mockserver) => {
+      const patchResp = await fetch(`${mockserver.url}/api/v1/orders/ord-2`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "CANCELLED" }),
+      });
+      assert.equal(patchResp.status, 200);
+      const body = (await patchResp.json()) as { status: string };
+      assert.equal(body.status, "CANCELLED");
+    });
+
   console.log("Real PactV4 contract generated and consumer-verified via Pact mock server.");
 }
 

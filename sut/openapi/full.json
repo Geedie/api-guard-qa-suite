@@ -3,27 +3,150 @@
   "info": {
     "title": "Multi-Tenant Order & Workspace API",
     "version": "1.0.0",
-    "description": "Complete OpenAPI specification with full field descriptions and business constraints."
+    "description": "Complete OpenAPI 3.1 specification with full field descriptions, schemas, security schemes, and business constraints."
+  },
+  "servers": [{ "url": "http://127.0.0.1:4100" }],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer", "bearerFormat": "JWT" }
+    }
   },
   "paths": {
+    "/health": {
+      "get": {
+        "summary": "Service health probe",
+        "description": "Returns service health and runtime flags.",
+        "responses": { "200": { "description": "Healthy" } }
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "summary": "Issue tenant-scoped JWT",
+        "description": "Authenticates username and password and returns HS256 JWT.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["username", "password"] } } }
+        },
+        "responses": {
+          "200": { "description": "Authenticated" },
+          "401": { "description": "Invalid credentials" }
+        }
+      }
+    },
     "/api/v1/workspaces": {
       "post": {
         "summary": "Create tenant workspace",
         "description": "Requires authenticated tenant user. Workspace name must be 3-64 chars.",
-        "x-business-rules": ["tenant_isolation", "unique_name_per_tenant"]
+        "security": [{ "bearerAuth": [] }],
+        "x-business-rules": ["tenant_isolation", "unique_name_per_tenant"],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["name"] } } }
+        },
+        "responses": {
+          "201": { "description": "Workspace created" },
+          "401": { "description": "Unauthorized" },
+          "409": { "description": "Duplicate workspace name" },
+          "422": { "description": "Validation error" }
+        }
+      },
+      "get": {
+        "summary": "List tenant workspaces",
+        "description": "Lists workspaces belonging to caller tenant (or all for ADMIN).",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Workspace list" }, "401": { "description": "Unauthorized" } }
       }
     },
     "/api/v1/orders": {
       "post": {
         "summary": "Create order inside tenant workspace",
         "description": "Quantity must be >= 1 and <= 100. Workspace must belong to authenticated tenant.",
-        "x-business-rules": ["quantity_range_1_to_100", "workspace_ownership_required"]
+        "security": [{ "bearerAuth": [] }],
+        "x-business-rules": ["quantity_range_1_to_100", "workspace_ownership_required"],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["workspaceId", "item", "quantity"] } } }
+        },
+        "responses": {
+          "201": { "description": "Order created" },
+          "403": { "description": "Forbidden workspace" },
+          "422": { "description": "Validation error" }
+        }
       }
     },
     "/api/v1/orders/{id}": {
       "get": {
         "summary": "Fetch order by ID",
-        "description": "Enforces BOLA check: only owner tenant or admin may access."
+        "description": "Enforces BOLA check: only owner tenant or admin may access.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Order details" },
+          "403": { "description": "Forbidden (BOLA)" },
+          "404": { "description": "Not found" }
+        }
+      },
+      "patch": {
+        "summary": "Cancel order by ID",
+        "description": "Enforces BOLA check and allows status transition to CANCELLED.",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": {
+          "200": { "description": "Order cancelled" },
+          "403": { "description": "Forbidden (BOLA)" },
+          "404": { "description": "Not found" },
+          "422": { "description": "Unsupported transition" }
+        }
+      }
+    },
+    "/api/v1/users/me": {
+      "get": {
+        "summary": "Get current user profile",
+        "description": "Returns public user fields excluding password_hash and internal_notes.",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Profile" }, "401": { "description": "Unauthorized" } }
+      },
+      "patch": {
+        "summary": "Update current user profile",
+        "description": "Rejects mass assignment of role, tenantId, and id (BOPLA).",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Updated" }, "403": { "description": "Forbidden (BOPLA)" } }
+      }
+    },
+    "/api/v1/admin/users/{id}": {
+      "delete": {
+        "summary": "Delete user (Admin only)",
+        "description": "Requires ADMIN role (BFLA).",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Deleted" }, "403": { "description": "Forbidden (BFLA)" }, "404": { "description": "Not found" } }
+      }
+    },
+    "/api/v1/admin/audit-export": {
+      "post": {
+        "summary": "Export order audit count (Admin only)",
+        "description": "Requires ADMIN role (BFLA).",
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "Exported" }, "403": { "description": "Forbidden (BFLA)" } }
+      }
+    },
+    "/mcp/tools/call": {
+      "post": {
+        "summary": "Evaluate and execute MCP tool call",
+        "description": "Runs 2-way MCPPolicyGuard ingress and egress checks.",
+        "responses": {
+          "200": { "description": "Allowed" },
+          "403": { "description": "Blocked by policy" },
+          "413": { "description": "Context overflow" },
+          "429": { "description": "Rate limit exceeded" }
+        }
+      }
+    },
+    "/mcp/audit-log": {
+      "get": {
+        "summary": "Read MCP policy audit log",
+        "description": "Returns bounded MCPPolicyGuard audit entries.",
+        "responses": { "200": { "description": "Audit entries" } }
       }
     }
   }

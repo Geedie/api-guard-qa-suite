@@ -4,6 +4,68 @@
   },
   "interactions": [
     {
+      "description": "a request to cancel order ord-2",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "tenant_a_user has active order ord-2"
+        }
+      ],
+      "request": {
+        "body": {
+          "content": {
+            "status": "CANCELLED"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "method": "PATCH",
+        "path": "/api/v1/orders/ord-2"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "id": "ord-2",
+            "status": "CANCELLED"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.status": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
       "description": "a request to create a tenant workspace",
       "pending": false,
       "providerStates": [
@@ -183,6 +245,102 @@
           }
         },
         "status": 201
+      },
+      "type": "Synchronous/HTTP"
+    },
+    {
+      "description": "a request to fetch order ord-2",
+      "pending": false,
+      "providerStates": [
+        {
+          "name": "tenant_a_user has active order ord-2"
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "path": "/api/v1/orders/ord-2"
+      },
+      "response": {
+        "body": {
+          "content": {
+            "id": "ord-2",
+            "item": "pact-sku",
+            "quantity": 2,
+            "status": "CREATED",
+            "tenantId": "tenant-a",
+            "totalPrice": 50,
+            "workspaceId": "ws-1"
+          },
+          "contentType": "application/json",
+          "encoded": false
+        },
+        "headers": {
+          "Content-Type": [
+            "application/json"
+          ]
+        },
+        "matchingRules": {
+          "body": {
+            "$.id": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.item": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.quantity": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "integer"
+                }
+              ]
+            },
+            "$.status": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "regex",
+                  "regex": "^(CREATED|CANCELLED)$"
+                }
+              ]
+            },
+            "$.tenantId": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            },
+            "$.totalPrice": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "number"
+                }
+              ]
+            },
+            "$.workspaceId": {
+              "combine": "AND",
+              "matchers": [
+                {
+                  "match": "type"
+                }
+              ]
+            }
+          }
+        },
+        "status": 200
       },
       "type": "Synchronous/HTTP"
     }

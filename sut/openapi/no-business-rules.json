@@ -6,13 +6,19 @@
   },
   "paths": {
     "/api/v1/workspaces": {
-      "post": {}
+      "post": {
+        "responses": { "201": { "description": "Created" } }
+      }
     },
     "/api/v1/orders": {
-      "post": {}
+      "post": {
+        "responses": { "201": { "description": "Created" } }
+      }
     },
     "/api/v1/orders/{id}": {
-      "get": {}
+      "get": {
+        "responses": { "200": { "description": "OK" } }
+      }
     }
   }
 }
