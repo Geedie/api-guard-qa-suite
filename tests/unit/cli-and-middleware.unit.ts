@@ -13,6 +13,7 @@ import {
 import { MCPPolicyGuard, signHitlApproval } from "../../mcp-governance/proxy-guard.js";
 import { buildSecretSarif, scanDirectoryForSecrets } from "../../mcp-governance/secret-scanner.js";
 import { checkSpecDrift } from "../../scripts/spec-drift-checker.js";
+import { createOtelMiddleware } from "../../sut/otel-middleware.js";
 import { createSutApp } from "../../sut/server.js";
 
 async function run(): Promise<void> {
@@ -345,7 +346,59 @@ async function run(): Promise<void> {
   );
   assert.equal(driftProc.status, 0);
 
-  console.log("MCP stdio JSON-RPC 2.0 & CLI subprocess unit tests PASSED.");
+  // 7. Orchestrator readiness draining (/readyz -> 503) & optional OTLP/HTTP JSON span exporter
+  const receivedOtlp: Array<Record<string, unknown>> = [];
+  const collectorApp = express();
+  collectorApp.use(express.json());
+  collectorApp.post("/v1/traces", (req, res) => {
+    receivedOtlp.push(req.body as Record<string, unknown>);
+    res.status(200).json({ partialSuccess: {} });
+  });
+  const collectorServer = collectorApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => collectorServer.once("listening", resolve));
+  const collectorAddr = collectorServer.address();
+  assert.ok(collectorAddr && typeof collectorAddr === "object");
+
+  const otlpApp = express();
+  const { otelTraceMiddleware: otlpMiddleware } = createOtelMiddleware(
+    10,
+    `http://127.0.0.1:${collectorAddr.port}`
+  );
+  otlpApp.use(otlpMiddleware);
+  otlpApp.get("/ping", (_req, res) => res.json({ pong: true }));
+  const otlpServer = otlpApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => otlpServer.once("listening", resolve));
+  const otlpAddr = otlpServer.address();
+  assert.ok(otlpAddr && typeof otlpAddr === "object");
+
+  const drainApp = createSutApp({ enableTestEndpoints: false, loginRateLimit: false });
+  const drainServer = drainApp.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => drainServer.once("listening", resolve));
+  const drainAddr = drainServer.address();
+  assert.ok(drainAddr && typeof drainAddr === "object");
+
+  try {
+    const readyBefore = await fetch(`http://127.0.0.1:${drainAddr.port}/readyz`);
+    assert.equal(readyBefore.status, 200);
+    drainApp.locals.setDraining(true);
+    const readyDraining = await fetch(`http://127.0.0.1:${drainAddr.port}/readyz`);
+    assert.equal(readyDraining.status, 503);
+    assert.equal(((await readyDraining.json()) as { status: string }).status, "draining");
+    const healthDraining = await fetch(`http://127.0.0.1:${drainAddr.port}/health`);
+    assert.equal(healthDraining.status, 200);
+
+    const pingRes = await fetch(`http://127.0.0.1:${otlpAddr.port}/ping`);
+    assert.equal(pingRes.status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.ok(receivedOtlp.length >= 1, "Expected OTLP collector to receive at least one span batch");
+    assert.ok(Array.isArray(receivedOtlp[0].resourceSpans));
+  } finally {
+    await new Promise<void>((resolve) => drainServer.close(() => resolve()));
+    await new Promise<void>((resolve) => otlpServer.close(() => resolve()));
+    await new Promise<void>((resolve) => collectorServer.close(() => resolve()));
+  }
+
+  console.log("MCP stdio JSON-RPC 2.0, CLI subprocess & orchestrator readiness unit tests PASSED.");
 }
 
 run().catch((err) => {

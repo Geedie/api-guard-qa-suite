@@ -42,10 +42,21 @@ jobs:
     permissions:
       contents: read
       packages: write
+      security-events: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
+      - name: Lint Dockerfile with Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: error
+      - name: Validate Compose configuration
+        run: docker compose -f docker-compose.yml config --quiet
+      - name: Validate Kubernetes manifests
+        run: |
+          docker run --rm -v "${{ github.workspace }}/k8s:/k8s:ro" ghcr.io/yannh/kubeconform:v0.6.7 -summary -strict -ignore-filename-pattern 'kustomization\.yaml|README\.md' /k8s
       - name: Smoke-build & run CLI image
         uses: docker/build-push-action@v6
         with:
@@ -58,14 +69,48 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Verify CLI container entrypoint
         run: docker run --rm api-guard-cli:smoke --help
-      - name: Trivy scan CLI image
+      - name: Smoke-build & verify SUT runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          load: true
+          push: false
+          tags: api-guard-sut:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Verify SUT readiness & graceful SIGTERM shutdown
+        run: |
+          CID=$(docker run -d --read-only --tmpfs /tmp -e SUT_JWT_SECRET=ci-smoke-jwt-secret-value-32chars -e MCP_API_KEY=ci-smoke-mcp-key -e MCP_HITL_SECRET=ci-smoke-hitl-secret api-guard-sut:smoke)
+          trap "docker rm -f $CID >/dev/null 2>&1 || true" EXIT
+          READY=0
+          for i in $(seq 1 15); do
+            if docker exec "$CID" wget -qO- http://127.0.0.1:4100/readyz >/dev/null 2>&1; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          test "$READY" -eq 1
+          docker stop -t 10 "$CID"
+          EXIT_CODE=$(docker inspect "$CID" --format='{{.State.ExitCode}}')
+          test "$EXIT_CODE" -eq 0
+      - name: Trivy scan SUT runtime image (SARIF + enforce CRITICAL)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: "api-guard-cli:smoke"
-          format: "table"
-          exit-code: "0"
+          image-ref: "api-guard-sut:smoke"
+          format: "sarif"
+          output: "trivy-api-guard.sarif"
+          exit-code: "1"
           ignore-unfixed: true
-          severity: "CRITICAL,HIGH"
+          severity: "CRITICAL"
+      - name: Upload Trivy SARIF
+        if: always()
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: "trivy-api-guard.sarif"
+          category: "trivy-api-guard-sut"
       - name: Smoke-build & run QA runner unit tests
         uses: docker/build-push-action@v6
         with:

@@ -40,16 +40,117 @@ export class BoundedInMemorySpanExporter extends InMemorySpanExporter {
   }
 }
 
-export function createOtelMiddleware(maxSpans = DEFAULT_MAX_INMEMORY_SPANS): {
+function resolveOtlpTracesUrl(rawEndpoint: string): string {
+  const trimmed = rawEndpoint.trim().replace(/\/+$/, "");
+  return trimmed.endsWith("/v1/traces") ? trimmed : `${trimmed}/v1/traces`;
+}
+
+function toOtlpAttributeValue(value: unknown): Record<string, unknown> {
+  if (typeof value === "boolean") return { boolValue: value };
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? { intValue: String(value) } : { doubleValue: value };
+  }
+  return { stringValue: String(value) };
+}
+
+function hrTimeToUnixNano(hrTime: [number, number]): string {
+  return (BigInt(hrTime[0]) * 1_000_000_000n + BigInt(hrTime[1])).toString();
+}
+
+export function buildOtlpTracesPayload(spans: ReadableSpan[], serviceName: string): Record<string, unknown> {
+  return {
+    resourceSpans: [
+      {
+        resource: {
+          attributes: [{ key: ATTR_SERVICE_NAME, value: { stringValue: serviceName } }],
+        },
+        scopeSpans: [
+          {
+            scope: { name: "api-guard-sut-tracer" },
+            spans: spans.map((s) => {
+              const ctx = s.spanContext();
+              const attributes = Object.entries(s.attributes ?? {}).map(([key, val]) => ({
+                key,
+                value: toOtlpAttributeValue(val),
+              }));
+              return {
+                traceId: ctx.traceId,
+                spanId: ctx.spanId,
+                parentSpanId: s.parentSpanContext?.spanId ?? "",
+                name: s.name,
+                kind: 2,
+                startTimeUnixNano: hrTimeToUnixNano(s.startTime),
+                endTimeUnixNano: hrTimeToUnixNano(s.endTime),
+                attributes,
+                status: { code: s.status.code },
+              };
+            }),
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export class OtlpHttpJsonSpanExporter {
+  private readonly endpointUrl: string;
+  private readonly serviceName: string;
+  private readonly timeoutMs: number;
+
+  constructor(endpoint: string, serviceName = "api-guard-multi-tenant-sut", timeoutMs = 2000) {
+    this.endpointUrl = resolveOtlpTracesUrl(endpoint);
+    this.serviceName = serviceName;
+    this.timeoutMs = timeoutMs;
+  }
+
+  export(spans: ReadableSpan[], resultCallback: (result: { code: number }) => void): void {
+    if (spans.length === 0) {
+      resultCallback({ code: 0 });
+      return;
+    }
+    const payload = buildOtlpTracesPayload(spans, this.serviceName);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    timer.unref?.();
+    fetch(this.endpointUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    })
+      .then((res) => {
+        clearTimeout(timer);
+        resultCallback({ code: res.ok ? 0 : 1 });
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        resultCallback({ code: 1 });
+      });
+  }
+
+  shutdown(): Promise<void> {
+    return Promise.resolve();
+  }
+}
+
+export function createOtelMiddleware(
+  maxSpans = DEFAULT_MAX_INMEMORY_SPANS,
+  otlpEndpoint = process.env.OTEL_EXPORTER_OTLP_ENDPOINT ?? ""
+): {
   spanExporter: BoundedInMemorySpanExporter;
   otelTraceMiddleware: (req: Request, res: Response, next: NextFunction) => void;
 } {
   const localExporter = new BoundedInMemorySpanExporter(maxSpans);
+  const serviceName = process.env.OTEL_SERVICE_NAME ?? "api-guard-multi-tenant-sut";
+  const spanProcessors = [new SimpleSpanProcessor(localExporter)];
+  if (otlpEndpoint.trim().length > 0) {
+    spanProcessors.push(new SimpleSpanProcessor(new OtlpHttpJsonSpanExporter(otlpEndpoint, serviceName)));
+  }
   const provider = new BasicTracerProvider({
     resource: resourceFromAttributes({
-      [ATTR_SERVICE_NAME]: "api-guard-multi-tenant-sut",
+      [ATTR_SERVICE_NAME]: serviceName,
     }),
-    spanProcessors: [new SimpleSpanProcessor(localExporter)],
+    spanProcessors,
   });
   const tracer = provider.getTracer("api-guard-sut-tracer");
 

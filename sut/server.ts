@@ -217,6 +217,12 @@ export function createSutApp(options?: SutAppOptions) {
     return (req.header("x-test-vuln-mode") ?? process.env.VULN_MODE ?? "").toLowerCase();
   }
 
+  let draining = false;
+  app.locals.setDraining = (value: boolean) => {
+    draining = value;
+  };
+  app.locals.isDraining = () => draining;
+
   app.get("/health", (_req, res) => {
     res.json({
       status: "ok",
@@ -228,6 +234,14 @@ export function createSutApp(options?: SutAppOptions) {
   });
 
   app.get("/readyz", (_req, res) => {
+    if (draining) {
+      res.status(503).json({
+        status: "draining",
+        service: "api-guard-sut",
+        version: SUT_VERSION,
+      });
+      return;
+    }
     res.json({
       status: "ready",
       service: "api-guard-sut",
@@ -500,13 +514,28 @@ export function createSutApp(options?: SutAppOptions) {
 if (process.argv[1]?.endsWith("server.ts") || process.argv[1]?.endsWith("server.js")) {
   const port = Number(process.env.PORT ?? 4100);
   const host = process.env.HOST ?? "127.0.0.1";
+  const shutdownTimeoutMs = Number(process.env.SHUTDOWN_TIMEOUT_MS ?? 10_000);
   const app = createSutApp();
   const server = app.listen(port, host, () => {
     console.log(`API-Guard SUT listening on http://${host}:${port}`);
   });
+  let shuttingDown = false;
   const shutdown = (signal: string) => {
-    console.log(`Received ${signal}; closing API-Guard SUT...`);
-    server.close(() => process.exit(0));
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; draining and closing API-Guard SUT...`);
+    if (typeof app.locals.setDraining === "function") {
+      app.locals.setDraining(true);
+    }
+    const forceTimer = setTimeout(() => {
+      console.error(`Graceful shutdown timed out after ${shutdownTimeoutMs}ms; forcing exit.`);
+      process.exit(1);
+    }, shutdownTimeoutMs);
+    forceTimer.unref();
+    server.close(() => {
+      clearTimeout(forceTimer);
+      process.exit(0);
+    });
   };
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.once("SIGINT", () => shutdown("SIGINT"));

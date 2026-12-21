@@ -1,0 +1,151 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-guard-sut
+  namespace: qa-governance
+  labels:
+    app.kubernetes.io/name: api-guard-sut
+    app.kubernetes.io/component: sut
+    app.kubernetes.io/part-of: api-guard-qa-suite
+spec:
+  replicas: 2
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api-guard-sut
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api-guard-sut
+        app.kubernetes.io/component: sut
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api-guard-sut
+          image: ghcr.io/geedie/api-guard-qa-suite:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 4100
+              protocol: TCP
+          env:
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "4100"
+            - name: ALLOW_VULN_SIMULATION
+              value: "false"
+            - name: ENABLE_TEST_ENDPOINTS
+              value: "false"
+            - name: SHUTDOWN_TIMEOUT_MS
+              value: "10000"
+            - name: SUT_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: api-guard-sut-secrets
+                  key: sut-jwt-secret
+            - name: MCP_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: api-guard-sut-secrets
+                  key: mcp-api-key
+            - name: MCP_HITL_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: api-guard-sut-secrets
+                  key: mcp-hitl-secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          startupProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 3
+            failureThreshold: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-guard-sut
+  namespace: qa-governance
+  labels:
+    app.kubernetes.io/name: api-guard-sut
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: api-guard-sut
+  ports:
+    - name: http
+      port: 4100
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-guard-sut-pdb
+  namespace: qa-governance
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api-guard-sut
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-guard-sut-hpa
+  namespace: qa-governance
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api-guard-sut
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 75
