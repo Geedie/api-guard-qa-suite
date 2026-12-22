@@ -29,7 +29,7 @@ jobs:
       - run: npm run verify:pack
       - run: node dist/scripts/cli.js scan-secrets tests fixtures contracts mcp-governance scripts --sarif reports/secrets.sarif.json
       - run: npm run test:all
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: api-guard-qa-reports
