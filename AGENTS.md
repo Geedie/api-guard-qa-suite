@@ -1,5 +1,8 @@
 # AGENTS.md — API-Guard QA Suite (Dự án 02 — TypeScript Stack)
 
+> **3-AI Collaboration Entry (ChatGPT / Codex — Coder + Reviewer):**
+> Đọc [`_ai/RULES.md`](./_ai/RULES.md), [`_ai/ARCHITECTURE.md`](./_ai/ARCHITECTURE.md), [`_ai/TASKS.md`](./_ai/TASKS.md), và [`_ai/skills/INDEX.md`](./_ai/skills/INDEX.md) trước khi sửa mã. Chỉ đọc các file trong `Read Scope` của `_ai/tasks/<TASK-ID>/spec.md`, không tự sửa Shared Contracts (chỉ đọc), ghi file nháp vào `_ai/sandbox/gpt/`, và review chéo trong `review.md` bằng `[BLOCKER]`/`[WARN]`/`[NIT]`.
+
 Nền tảng kiểm thử dịch trái 4 cổng cho hệ sinh thái vi dịch vụ đa khách thuê (`multi-tenant`), bảo mật `OWASP API Top 10`, `PactV4` contract testing, `OpenTelemetry`, và lớp bảo vệ tác nhân `MCP` tất định ngoài mô hình (khoảng trống nghiên cứu `G5`–`G7`).
 
 ## 1. Tech Stack & Cấu Trúc Thư Mục

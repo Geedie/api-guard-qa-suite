@@ -1,5 +1,18 @@
 version: "1.0"
 enforcement_mode: "deterministic_external_proxy"
+session_risk_policy:
+  sensitive_read_tools:
+    - "read_secrets"
+    - "export_customers"
+    - "query_pii"
+    - "get_credentials"
+  external_egress_tools:
+    - "http_post"
+    - "send_webhook"
+    - "send_email"
+    - "upload_external"
+  max_mutations_per_session: 25
+  session_ttl_seconds: 900
 rules:
   - id: "READ_ONLY_AUTONOMOUS"
     http_methods: ["GET", "HEAD", "OPTIONS"]

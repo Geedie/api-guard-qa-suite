@@ -40,7 +40,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit && tsx scripts/cli.ts scan-secrets tests fixtures contracts mcp-governance sut scripts",
     "verify:pack": "npm run build && npm pack --dry-run",
-    "test:unit": "tsx tests/unit/proxy-guard.unit.ts && tsx tests/unit/cli-and-middleware.unit.ts",
+    "test:unit": "tsx tests/unit/proxy-guard.unit.ts && tsx tests/unit/cli-and-middleware.unit.ts && tsx tests/unit/wave6-mcp-security.unit.ts",
     "test:drift": "tsx scripts/cli.ts check-drift --output reports/api-drift-report.json",
     "sut:start": "tsx sut/server.ts",
     "test:api": "playwright test",

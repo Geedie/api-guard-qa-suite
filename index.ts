@@ -53,6 +53,39 @@ export {
   type RateLimitMiddlewareOptions,
 } from "./sut/security-middleware.js";
 export {
+  formatOcsfAuditEvent,
+  isValidLuhn,
+  redactSensitiveData,
+  type DlpRedactionEntry,
+  type DlpRedactionResult,
+  type RedactSensitiveDataOptions,
+} from "./mcp-governance/dlp-redactor.js";
+
+export {
+  computeToolFingerprint,
+  createToolLockFile,
+  loadToolLockFile,
+  verifyToolsAgainstLock,
+  type McpToolDefinition,
+  type McpToolLockEntry,
+  type McpToolLockFile,
+  type ToolLockVerificationResult,
+} from "./mcp-governance/tool-lock.js";
+
+export {
+  createMcpHttpProxyApp,
+  startMcpHttpProxy,
+  type McpHttpProxyOptions,
+} from "./mcp-governance/mcp-http-proxy.js";
+
+export {
+  buildPrSummaryMarkdown,
+  STICKY_PR_MARKER,
+  writePrSummaryMarkdown,
+  type PrSummaryOptions,
+} from "./scripts/pr-summary.js";
+
+export {
   checkSpecDrift,
   extractExpressRoutes,
   extractOpenApiRoutes,

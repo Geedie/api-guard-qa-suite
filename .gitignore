@@ -15,3 +15,7 @@ reports/*.json
 # Local Secrets
 .env
 .env.local
+
+# AI Orchestration Sandbox & Read-Only References
+_ai/sandbox/
+references/

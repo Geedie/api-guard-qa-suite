@@ -11,6 +11,7 @@
     "mcp-governance/**/*.ts",
     "sut/**/*.ts",
     "scripts/cli.ts",
+    "scripts/pr-summary.ts",
     "scripts/spec-drift-checker.ts"
   ]
 }

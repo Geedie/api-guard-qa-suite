@@ -1,6 +1,12 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { MCPPolicyGuard, type PolicyDecision } from "./proxy-guard.js";
+import {
+  loadToolLockFile,
+  verifyToolsAgainstLock,
+  type McpToolDefinition,
+  type McpToolLockFile,
+} from "./tool-lock.js";
 
 export interface JsonRpcMessage {
   jsonrpc?: string;
@@ -182,10 +188,17 @@ export function processClientJsonRpcMessage(
   };
 }
 
+export interface UpstreamInterceptionOptions {
+  toolLock?: McpToolLockFile;
+  allowNewTools?: boolean;
+  redactEgressPii?: boolean;
+}
+
 export function processUpstreamJsonRpcMessage(
   rawLine: string,
   guard: MCPPolicyGuard,
-  pendingCalls: Map<string, string>
+  pendingCalls: Map<string, string>,
+  opts?: UpstreamInterceptionOptions
 ): UpstreamInterceptionResult {
   const trimmed = rawLine.trim();
   if (!trimmed) {
@@ -225,7 +238,39 @@ export function processUpstreamJsonRpcMessage(
     return { action: "forward", line: rawLine };
   }
 
-  const decision = guard.evaluateEgressResponse(toolName, msg.result);
+  if (toolName === "tools/list" && opts?.toolLock && typeof msg.result === "object" && msg.result !== null) {
+    const resultObj = msg.result as Record<string, unknown>;
+    if (Array.isArray(resultObj.tools)) {
+      const lockCheck = verifyToolsAgainstLock(
+        resultObj.tools as McpToolDefinition[],
+        opts.toolLock,
+        { allowNewTools: opts.allowNewTools }
+      );
+      if (!lockCheck.valid) {
+        const lockDecision: PolicyDecision = {
+          allowed: false,
+          statusCode: 403,
+          code: "POLICY_TOOL_RUG_PULL_BLOCKED",
+          reason: lockCheck.reason,
+        };
+        const errorPayload = JSON.stringify({
+          jsonrpc: msg.jsonrpc ?? "2.0",
+          id: msg.id,
+          error: {
+            code: -32003,
+            message: lockCheck.reason,
+            data: lockDecision,
+          },
+        });
+        return { action: "block", line: errorPayload, decision: lockDecision };
+      }
+    }
+  }
+
+  const sanitized = guard.inspectAndSanitizeEgress(toolName, msg.result, {
+    redactPii: opts?.redactEgressPii,
+  });
+  const decision = sanitized.decision;
   if (!decision.allowed) {
     const errorPayload = JSON.stringify({
       jsonrpc: msg.jsonrpc ?? "2.0",
@@ -239,18 +284,32 @@ export function processUpstreamJsonRpcMessage(
     return { action: "block", line: errorPayload, decision };
   }
 
+  if (sanitized.redactions.length > 0) {
+    const rewritten = JSON.stringify({ ...msg, result: sanitized.sanitizedBody });
+    return { action: "forward", line: rewritten, decision };
+  }
+
   return { action: "forward", line: rawLine, decision };
 }
 
 export function startMcpStdioProxy(
   command: string,
   args: string[],
-  opts?: { policyPath?: string; callerId?: string; strictHitlBinding?: boolean }
+  opts?: {
+    policyPath?: string;
+    callerId?: string;
+    strictHitlBinding?: boolean;
+    toolLockPath?: string;
+    allowNewTools?: boolean;
+    redactEgressPii?: boolean;
+  }
 ): void {
   const guard = new MCPPolicyGuard({
     policyPath: opts?.policyPath,
     strictHitlBinding: opts?.strictHitlBinding,
+    redactEgressPii: opts?.redactEgressPii,
   });
+  const toolLock = opts?.toolLockPath ? loadToolLockFile(opts.toolLockPath) : undefined;
   const pendingCalls = new Map<string, string>();
   const child = spawn(command, args, {
     stdio: ["pipe", "pipe", "inherit"],
@@ -277,7 +336,11 @@ export function startMcpStdioProxy(
   });
 
   upstreamRl.on("line", (line) => {
-    const res = processUpstreamJsonRpcMessage(line, guard, pendingCalls);
+    const res = processUpstreamJsonRpcMessage(line, guard, pendingCalls, {
+      toolLock,
+      allowNewTools: opts?.allowNewTools,
+      redactEgressPii: opts?.redactEgressPii,
+    });
     process.stdout.write(res.line + "\n");
   });
 

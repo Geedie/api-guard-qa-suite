@@ -3,6 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import yaml from "js-yaml";
 import { z } from "zod";
+import {
+  formatOcsfAuditEvent,
+  redactSensitiveData,
+  type DlpRedactionEntry,
+} from "./dlp-redactor.js";
 
 const PolicyRuleSchema = z.object({
   id: z.string().min(1),
@@ -18,10 +23,18 @@ const PolicyRuleSchema = z.object({
   action_on_match: z.string().optional(),
 });
 
+const SessionRiskPolicySchema = z.object({
+  sensitive_read_tools: z.array(z.string().min(1)).default([]),
+  external_egress_tools: z.array(z.string().min(1)).default([]),
+  max_mutations_per_session: z.number().int().positive().optional(),
+  session_ttl_seconds: z.number().int().positive().default(900),
+});
+
 const PolicyConfigSchema = z.object({
   version: z.union([z.string(), z.number()]).transform((v) => String(v)),
   enforcement_mode: z.string().min(1),
   tool_methods: z.record(z.string(), z.string()).optional(),
+  session_risk_policy: SessionRiskPolicySchema.optional(),
   rules: z.array(PolicyRuleSchema).min(1),
 });
 
@@ -406,6 +419,13 @@ export interface MCPPolicyGuardOptions {
   maxAuditEntries?: number;
   maxConsumedNonces?: number;
   strictHitlBinding?: boolean;
+  redactEgressPii?: boolean;
+}
+
+interface SessionRiskState {
+  taintedSensitiveRead: boolean;
+  mutationCount: number;
+  lastUpdatedMs: number;
 }
 
 export class MCPPolicyGuard {
@@ -415,9 +435,17 @@ export class MCPPolicyGuard {
   private readonly maxConsumedNonces: number;
   private readonly maxTrackedCallers = 1000;
   private readonly strictHitlBinding: boolean;
+  private readonly redactEgressPii: boolean;
   private readonly mutatingCallTimestamps = new Map<string, number[]>();
   private readonly consumedHitlNonces = new Map<string, number>();
-  public readonly auditLog: Array<{ timestamp: string; toolName: string; decision: PolicyDecision }> = [];
+  private readonly sessionStates = new Map<string, SessionRiskState>();
+  public readonly auditLog: Array<{
+    timestamp: string;
+    toolName: string;
+    callerId?: string;
+    redactions?: number;
+    decision: PolicyDecision;
+  }> = [];
 
   constructor(policyPathOrOptions?: string | MCPPolicyGuardOptions) {
     const opts: MCPPolicyGuardOptions =
@@ -427,6 +455,7 @@ export class MCPPolicyGuard {
     this.maxAuditEntries = opts.maxAuditEntries ?? DEFAULT_MAX_AUDIT_ENTRIES;
     this.maxConsumedNonces = opts.maxConsumedNonces ?? DEFAULT_MAX_CONSUMED_NONCES;
     this.strictHitlBinding = opts.strictHitlBinding ?? false;
+    this.redactEgressPii = opts.redactEgressPii ?? false;
     const localPolicy = path.resolve(__dirname, "policy.yaml");
     const distFallback = path.resolve(__dirname, "..", "..", "mcp-governance", "policy.yaml");
     const resolved = opts.policyPath ?? (fs.existsSync(localPolicy) ? localPolicy : distFallback);
@@ -450,10 +479,48 @@ export class MCPPolicyGuard {
   public resetRateLimits(): void {
     this.mutatingCallTimestamps.clear();
     this.consumedHitlNonces.clear();
+    this.sessionStates.clear();
+  }
+
+  public resetSessions(): void {
+    this.sessionStates.clear();
   }
 
   public resetAuditLog(): void {
     this.auditLog.length = 0;
+  }
+
+  private matchesToolList(toolName: string, list: string[]): boolean {
+    const lower = toolName.toLowerCase();
+    return list.some((entry) => {
+      const target = entry.toLowerCase();
+      return lower === target || lower.includes(target);
+    });
+  }
+
+  private getOrPruneSession(caller: string, nowMs: number): SessionRiskState {
+    const ttlMs = (this.config.session_risk_policy?.session_ttl_seconds ?? 900) * 1000;
+    for (const [k, st] of this.sessionStates.entries()) {
+      if (nowMs - st.lastUpdatedMs > ttlMs) {
+        this.sessionStates.delete(k);
+      }
+    }
+    if (this.sessionStates.size >= this.maxTrackedCallers && !this.sessionStates.has(caller)) {
+      const oldest = this.sessionStates.keys().next().value;
+      if (oldest !== undefined) this.sessionStates.delete(oldest);
+    }
+    const existing = this.sessionStates.get(caller);
+    if (existing) {
+      existing.lastUpdatedMs = nowMs;
+      return existing;
+    }
+    const fresh: SessionRiskState = {
+      taintedSensitiveRead: false,
+      mutationCount: 0,
+      lastUpdatedMs: nowMs,
+    };
+    this.sessionStates.set(caller, fresh);
+    return fresh;
   }
 
   private findRuleMatch(rule: PolicyRule | undefined, inspectedText: string): string | undefined {
@@ -570,8 +637,45 @@ export class MCPPolicyGuard {
     }
 
     const caller = req.callerId ?? "default-agent";
+    const now = Date.now();
+    const sessionPolicy = this.config.session_risk_policy;
+    const sessionState = sessionPolicy ? this.getOrPruneSession(caller, now) : undefined;
+
+    if (
+      sessionPolicy &&
+      sessionState &&
+      sessionState.taintedSensitiveRead &&
+      this.matchesToolList(req.toolName, sessionPolicy.external_egress_tools)
+    ) {
+      return this.record(
+        req.toolName,
+        {
+          allowed: false,
+          statusCode: 403,
+          code: "POLICY_EXFILTRATION_CHAIN_BLOCKED",
+          reason: `Blocked potential exfiltration chain: caller '${caller}' previously read sensitive data and attempted external egress via '${req.toolName}'`,
+        },
+        caller
+      );
+    }
+
     if (mutatingMethods.includes(method)) {
-      const now = Date.now();
+      if (
+        sessionPolicy?.max_mutations_per_session !== undefined &&
+        sessionState &&
+        sessionState.mutationCount >= sessionPolicy.max_mutations_per_session
+      ) {
+        return this.record(
+          req.toolName,
+          {
+            allowed: false,
+            statusCode: 429,
+            code: "POLICY_SESSION_MUTATION_BUDGET_EXCEEDED",
+            reason: `Session mutation budget (${sessionPolicy.max_mutations_per_session}) exceeded for caller '${caller}'`,
+          },
+          caller
+        );
+      }
       const windowMs = 60_000;
       const recent = (this.mutatingCallTimestamps.get(caller) ?? []).filter(
         (ts) => now - ts < windowMs
@@ -653,13 +757,27 @@ export class MCPPolicyGuard {
       }
     }
 
-    return this.record(req.toolName, {
-      allowed: true,
-      statusCode: 200,
-      code: "POLICY_ALLOWED",
-      reason: `Method ${method} permitted under ${this.config.enforcement_mode}`,
-      ...(patternResult.warnings.length > 0 ? { warnings: patternResult.warnings } : {}),
-    });
+    if (sessionPolicy && sessionState) {
+      if (this.matchesToolList(req.toolName, sessionPolicy.sensitive_read_tools)) {
+        sessionState.taintedSensitiveRead = true;
+      }
+      if (mutatingMethods.includes(method)) {
+        sessionState.mutationCount += 1;
+      }
+      sessionState.lastUpdatedMs = now;
+    }
+
+    return this.record(
+      req.toolName,
+      {
+        allowed: true,
+        statusCode: 200,
+        code: "POLICY_ALLOWED",
+        reason: `Method ${method} permitted under ${this.config.enforcement_mode}`,
+        ...(patternResult.warnings.length > 0 ? { warnings: patternResult.warnings } : {}),
+      },
+      caller
+    );
   }
 
   public evaluateEgressResponse(toolName: string, responseBody: unknown): PolicyDecision {
@@ -700,13 +818,48 @@ export class MCPPolicyGuard {
     });
   }
 
-  private record(toolName: string, decision: PolicyDecision): PolicyDecision {
+  public inspectAndSanitizeEgress(
+    toolName: string,
+    responseBody: unknown,
+    options?: { redactPii?: boolean }
+  ): { decision: PolicyDecision; sanitizedBody: unknown; redactions: DlpRedactionEntry[] } {
+    const decision = this.evaluateEgressResponse(toolName, responseBody);
+    if (!decision.allowed) {
+      return { decision, sanitizedBody: responseBody, redactions: [] };
+    }
+    const shouldRedact = options?.redactPii ?? this.redactEgressPii;
+    if (!shouldRedact || responseBody === undefined || responseBody === null) {
+      return { decision, sanitizedBody: responseBody, redactions: [] };
+    }
+    const dlp = redactSensitiveData(responseBody);
+    if (dlp.totalRedactions > 0 && this.auditLog.length > 0) {
+      this.auditLog[this.auditLog.length - 1].redactions = dlp.totalRedactions;
+    }
+    return {
+      decision,
+      sanitizedBody: dlp.sanitized,
+      redactions: dlp.redactions,
+    };
+  }
+
+  public exportAuditLogOcsf(): string {
+    return this.auditLog
+      .map((entry) => JSON.stringify(formatOcsfAuditEvent(entry)))
+      .join("\n");
+  }
+
+  private record(
+    toolName: string,
+    decision: PolicyDecision,
+    callerId?: string
+  ): PolicyDecision {
     if (this.auditLog.length >= this.maxAuditEntries) {
       this.auditLog.splice(0, this.auditLog.length - this.maxAuditEntries + 1);
     }
     this.auditLog.push({
       timestamp: new Date().toISOString(),
       toolName,
+      ...(callerId ? { callerId } : {}),
       decision,
     });
     return decision;

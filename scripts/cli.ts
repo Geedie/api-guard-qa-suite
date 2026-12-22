@@ -1,10 +1,18 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { startMcpHttpProxy } from "../mcp-governance/mcp-http-proxy.js";
 import { startMcpStdioProxy } from "../mcp-governance/mcp-stdio-proxy.js";
 import { MCPPolicyGuard, signHitlApproval } from "../mcp-governance/proxy-guard.js";
 import { buildSecretSarif, scanDirectoryForSecrets } from "../mcp-governance/secret-scanner.js";
+import {
+  createToolLockFile,
+  loadToolLockFile,
+  verifyToolsAgainstLock,
+  type McpToolDefinition,
+} from "../mcp-governance/tool-lock.js";
 import { createSutApp } from "../sut/server.js";
+import { writePrSummaryMarkdown } from "./pr-summary.js";
 import { checkSpecDrift } from "./spec-drift-checker.js";
 
 function readFlag(args: string[], flag: string): string | undefined {
@@ -27,8 +35,14 @@ function printUsage(): void {
       "                                                 Generate an expiring single-use HITL approval token",
       "  mcp-check --tool <t> --method <m> --path <p> [--policy <yaml>] [--payload <json>] [--oas-description <txt>] [--egress-json <json>] [--hitl-token <tok>] [--caller <id>] [--strict-hitl]",
       "                                                 Evaluate a tool call against MCPPolicyGuard",
-      "  proxy-stdio [--policy <yaml>] [--caller <id>] [--strict-hitl] -- <cmd> [args...]",
+      "  proxy-stdio [--policy <yaml>] [--caller <id>] [--strict-hitl] [--lock <json>] [--redact-pii] -- <cmd> [args...]",
       "                                                 Wrap a stdio MCP JSON-RPC 2.0 server with MCPPolicyGuard",
+      "  proxy-http --upstream <url> [--port <n>] [--host <h>] [--policy <yaml>] [--lock <json>] [--redact-pii] [--caller <id>] [--strict-hitl]",
+      "                                                 Start a Streamable HTTP / SSE MCP reverse proxy with MCPPolicyGuard",
+      "  mcp-lock --input <tools.json> [--output <lock.json>] [--verify <lock.json>] [--allow-new]",
+      "                                                 Pin or verify MCP tools/list SHA-256 definitions against rug-pull tampering",
+      "  pr-summary [--gates <json>] [--drift <json>] [--unified <json>] [--baseline <json>] [--output <md>]",
+      "                                                 Build a sticky PR summary Markdown report from gate artifacts",
       "  check-drift [--openapi <path>] [--tests <dir>] [--output <jsonPath>] [--json]",
       "                                                 Verify Express routes, OpenAPI spec, and tests have zero drift",
       "  serve                                          Start the reference Multi-Tenant SUT + MCP Guard server",
@@ -175,11 +189,88 @@ if (cmd === "proxy-stdio") {
   const policyPath = readFlag(flagArgs, "--policy");
   const callerId = readFlag(flagArgs, "--caller");
   const strictHitlBinding = flagArgs.includes("--strict-hitl");
+  const toolLockPath = readFlag(flagArgs, "--lock");
+  const redactEgressPii = flagArgs.includes("--redact-pii");
   startMcpStdioProxy(childCmdArgs[0], childCmdArgs.slice(1), {
     policyPath,
     callerId,
     strictHitlBinding,
+    toolLockPath,
+    redactEgressPii,
   });
+} else if (cmd === "proxy-http") {
+  const upstreamUrl = readFlag(rest, "--upstream");
+  if (!upstreamUrl) {
+    console.error("Missing required flag: --upstream <url>");
+    process.exit(1);
+  }
+  const portRaw = readFlag(rest, "--port");
+  const port = portRaw ? Number(portRaw) : 4200;
+  if (!Number.isInteger(port) || port <= 0) {
+    console.error("Invalid --port value");
+    process.exit(1);
+  }
+  const host = readFlag(rest, "--host") ?? "127.0.0.1";
+  const policyPath = readFlag(rest, "--policy");
+  const callerId = readFlag(rest, "--caller");
+  const strictHitlBinding = rest.includes("--strict-hitl");
+  const toolLockPath = readFlag(rest, "--lock");
+  const redactEgressPii = rest.includes("--redact-pii");
+  startMcpHttpProxy({
+    upstreamUrl,
+    port,
+    host,
+    policyPath,
+    callerId,
+    strictHitlBinding,
+    toolLockPath,
+    redactEgressPii,
+  });
+} else if (cmd === "mcp-lock") {
+  const inputPath = readFlag(rest, "--input");
+  if (!inputPath) {
+    console.error("Missing required flag: --input <tools.json>");
+    process.exit(1);
+  }
+  const parsed = JSON.parse(fs.readFileSync(inputPath, "utf-8")) as
+    | McpToolDefinition[]
+    | { tools?: McpToolDefinition[]; result?: { tools?: McpToolDefinition[] } };
+  const tools = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed.tools)
+      ? parsed.tools
+      : parsed.result?.tools ?? [];
+  const verifyPath = readFlag(rest, "--verify");
+  if (verifyPath) {
+    const lock = loadToolLockFile(verifyPath);
+    const res = verifyToolsAgainstLock(tools, lock, {
+      allowNewTools: rest.includes("--allow-new"),
+    });
+    console.log(JSON.stringify(res, null, 2));
+    process.exit(res.valid ? 0 : 1);
+  }
+  const lock = createToolLockFile(tools);
+  const outputPath = readFlag(rest, "--output");
+  if (outputPath) {
+    fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
+    fs.writeFileSync(outputPath, JSON.stringify(lock, null, 2) + "\n", "utf-8");
+    console.log(`Wrote MCP tool lock (${Object.keys(lock.tools).length} tools) to ${outputPath}`);
+  } else {
+    console.log(JSON.stringify(lock, null, 2));
+  }
+  process.exit(0);
+} else if (cmd === "pr-summary") {
+  const md = writePrSummaryMarkdown({
+    gatesPath: readFlag(rest, "--gates"),
+    driftPath: readFlag(rest, "--drift"),
+    unifiedPath: readFlag(rest, "--unified"),
+    baselinePath: readFlag(rest, "--baseline"),
+    outputPath: readFlag(rest, "--output"),
+  });
+  if (!readFlag(rest, "--output")) {
+    console.log(md);
+  }
+  process.exit(0);
 } else if (cmd === "check-drift") {
   const openapiPath = readFlag(rest, "--openapi");
   const testsDir = readFlag(rest, "--tests");
