@@ -1,16 +1,16 @@
-FROM node:22-alpine AS builder
+FROM node:26-alpine AS builder
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM node:22-alpine AS prod-deps
+FROM node:26-alpine AS prod-deps
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 
-FROM node:22-alpine AS runtime-base
+FROM node:26-alpine AS runtime-base
 LABEL org.opencontainers.image.title="api-guard-qa-suite" \
       org.opencontainers.image.description="Multi-Gate Shift-Left API QA, OWASP Security, Contract Testing & MCP Governance Suite" \
       org.opencontainers.image.version="1.0.0" \
@@ -32,7 +32,7 @@ FROM runtime-base AS cli
 ENTRYPOINT ["node", "dist/scripts/cli.js"]
 CMD ["--help"]
 
-FROM node:22-bookworm-slim AS qa-runner
+FROM node:26-bookworm-slim AS qa-runner
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 ENV PACT_DO_NOT_TRACK=true
