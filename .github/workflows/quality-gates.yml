@@ -95,28 +95,23 @@ jobs:
           docker stop -t 10 "$CID"
           EXIT_CODE=$(docker inspect "$CID" --format='{{.State.ExitCode}}')
           test "$EXIT_CODE" -eq 0
-      - name: Trivy scan SUT runtime image (SARIF + enforce CRITICAL)
+      - name: Trivy scan SUT runtime image (enforce CRITICAL)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "api-guard-sut:smoke"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: "CRITICAL"
+      - name: Generate Trivy SARIF report (SUT runtime image)
+        if: always()
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: "api-guard-sut:smoke"
           format: "sarif"
           output: "trivy-api-guard.sarif"
-          exit-code: "1"
+          exit-code: "0"
           ignore-unfixed: true
-          severity: "CRITICAL"
-      - name: Print Trivy SARIF findings on failure
-        if: failure()
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            if (!fs.existsSync("trivy-api-guard.sarif")) process.exit(0);
-            const sarif = JSON.parse(fs.readFileSync("trivy-api-guard.sarif", "utf8"));
-            for (const run of sarif.runs ?? []) {
-              for (const r of run.results ?? []) {
-                console.log(`[${r.level ?? "error"}] ${r.ruleId}: ${(r.message?.text ?? "").replace(/\s+/g, " ").slice(0, 300)}`);
-              }
-            }
-          '
       - name: Upload Trivy SARIF
         if: always()
         continue-on-error: true
